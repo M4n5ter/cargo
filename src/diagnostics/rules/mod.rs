@@ -146,7 +146,7 @@ pub static LINT_GROUPS: &[LintGroup] = &[
 
 const DEFAULT: LintGroup = LintGroup {
     name: "default",
-    desc: "all lints that are on by default (correctness, suspicious, style, complexity, perf)",
+    desc: "all lints that are on by default (correctness, style, suspicious)",
     default_level: LintLevel::Warn,
     feature_gate: None,
     hidden: false,
@@ -219,8 +219,8 @@ fn find_lint_or_group<'a>(
 
 #[cfg(test)]
 mod tests {
-    use crate::util::data_structures::HashSet;
-    use crate::util::data_structures::IndexMap;
+    use cargo_util::collections::HashSet;
+    use cargo_util::collections::IndexMap;
     use itertools::Itertools;
     use snapbox::ToDebug;
     use std::cmp::Reverse;

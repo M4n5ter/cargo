@@ -113,7 +113,7 @@
 mod job;
 mod job_state;
 
-use crate::util::data_structures::{HashMap, HashSet};
+use cargo_util::collections::{HashMap, HashSet};
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -152,6 +152,7 @@ use crate::util::machine_message::{self, Message as _};
 use crate::util::{self, internal};
 use crate::util::{DependencyQueue, GlobalContext, Progress, ProgressStyle, Queue};
 use crate::workspace::{PackageId, TargetKind};
+use cargo_util_schemas::manifest::TomlDebugInfo;
 use cargo_util_terminal::Shell;
 
 /// This structure is backed by the `DependencyQueue` type and manages the
@@ -874,9 +875,13 @@ impl<'gctx> DrainState<'gctx> {
         } else {
             "optimized"
         });
-        if profile.debuginfo.is_turned_on() {
-            opt_type += " + debuginfo";
-        }
+        opt_type += match profile.debuginfo.into_inner() {
+            TomlDebugInfo::Full => " + full debuginfo",
+            TomlDebugInfo::Limited
+            | TomlDebugInfo::LineTablesOnly
+            | TomlDebugInfo::LineDirectivesOnly => " + partial debuginfo",
+            TomlDebugInfo::None => "",
+        };
 
         let time_elapsed = util::elapsed(build_runner.bcx.gctx.invocation_instant().elapsed());
         if let Err(e) = self
@@ -1137,8 +1142,11 @@ impl<'gctx> DrainState<'gctx> {
         if unit.is_local() {
             // Do not show this if there are any errors or no fixable warnings
             if let FixableWarnings::Positive(fixable) = count.fixable {
-                // `cargo fix` doesn't have an option for custom builds
-                if !unit.target.is_custom_build() {
+                // `cargo fix` doesn't have an option for custom builds or rustdoc
+                if !unit.target.is_custom_build()
+                    && !unit.mode.is_doc()
+                    && !unit.mode.is_doc_scrape()
+                {
                     // To make sure the correct command is shown for `clippy` we
                     // check if `RUSTC_WORKSPACE_WRAPPER` is set and pointing towards
                     // `clippy-driver`.

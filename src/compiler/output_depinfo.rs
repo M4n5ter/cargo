@@ -1,7 +1,7 @@
 //! dep-info files for external build system integration.
 //! See [`output_depinfo`] for more.
 
-use crate::util::data_structures::HashSet;
+use cargo_util::collections::HashSet;
 use cargo_util::paths::normalize_path;
 use std::collections::BTreeSet;
 use std::io::{BufWriter, Write};
@@ -140,7 +140,7 @@ pub fn output_depinfo(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> Ca
     let basedir = match bcx.gctx.build_config()?.dep_info_basedir.clone() {
         Some(value) => {
             basedir_string = value
-                .resolve_path(bcx.gctx)
+                .resolve(bcx.gctx.cwd())
                 .as_os_str()
                 .to_str()
                 .ok_or_else(|| anyhow::format_err!("build.dep-info-basedir path not utf-8"))?

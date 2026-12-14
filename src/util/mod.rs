@@ -29,7 +29,7 @@ pub use self::workspace::{
     add_path_args, path_args, print_available_benches, print_available_binaries,
     print_available_examples, print_available_packages, print_available_tests,
 };
-pub use crate::context::{ConfigValue, GlobalContext, homedir};
+pub use crate::context::{ConfigValue, GlobalContext, cargo_home};
 
 pub mod auth;
 pub mod cache_lock;
@@ -55,7 +55,6 @@ mod io;
 pub mod job;
 mod local_poll_adapter;
 pub use local_poll_adapter::LocalPollAdapter;
-pub mod data_structures;
 mod lockserver;
 pub mod log_message;
 pub mod logger;

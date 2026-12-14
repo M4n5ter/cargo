@@ -65,6 +65,13 @@ const copyIcon = '\u{F018F}';
     <Sponsor language={language} />
   </div>
 
+  <section id="features">
+    <h2>{t.featuresTitle}</h2>
+    <ul class="features">
+      {t.features.map(([title, body]) => <li><h3 set:html={title} /><p set:html={body} /></li>)}
+    </ul>
+  </section>
+
   <section id="why">
     <h2>{t.whyTitle}</h2>
     <p class="section-desc" set:html={t.whyShort(asset(root + 'why/'))} />
@@ -159,6 +166,7 @@ const copyIcon = '\u{F018F}';
 <span class="cmdline">[build.gc]</span>
 max-size = "auto"      <span class="prompt"># or "15 GiB", "none"</span>
 shared-max-size = "50 GiB"
+projects-max-size = "50 GiB" <span class="prompt"># all other projects</span>
 max-unused = "1 day"
 shared-max-unused = "7 days"
 frequency = "1 hour"   <span class="prompt"># or "always", "never"</span>

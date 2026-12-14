@@ -2,7 +2,6 @@ use crate::command_prelude::*;
 use crate::util::cache_lock::CacheLockMode;
 use crate::util::time_span::parse_time_span;
 
-use crate::util::data_structures::IndexSet;
 use cargo::ops::CleanContext;
 use cargo::ops::{self, CleanOptions};
 use cargo::util::print_available_packages;
@@ -10,6 +9,7 @@ use cargo::workspace::gc::Gc;
 use cargo::workspace::gc::GcOpts;
 use cargo::workspace::gc::parse_human_size;
 use cargo::workspace::global_cache_tracker::GlobalCacheTracker;
+use cargo_util::collections::IndexSet;
 use clap_complete::ArgValueCandidates;
 use std::time::Duration;
 
@@ -27,6 +27,7 @@ pub fn cli() -> Command {
                 .help_heading(heading::PACKAGE_SELECTION),
         )
         .arg_release("Clean only release artifacts")
+        .arg_debug("clean")
         .arg_profile("Clean only artifacts of the specified profile")
         .arg_target_tuple("Target tuple to clean output for")
         .arg_target_dir()

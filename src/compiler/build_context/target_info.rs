@@ -10,7 +10,7 @@
 use crate::compiler::CompileKind;
 use crate::compiler::CompileMode;
 use crate::compiler::CompileTarget;
-use crate::compiler::CrateType;
+use crate::compiler::CrateTypeExt as _;
 use crate::compiler::apply_env_config;
 use crate::context::{GlobalContext, StringList, TargetConfig};
 use crate::util::interning::InternedString;
@@ -21,9 +21,10 @@ use crate::workspace::{Dependency, Package, Target, TargetKind, Workspace};
 use anyhow::Context as _;
 use cargo_platform::{Cfg, CfgExpr};
 use cargo_util::ProcessBuilder;
+use cargo_util_schemas::core::CrateType;
 use serde::Deserialize;
 
-use crate::util::data_structures::HashMap;
+use cargo_util::collections::HashMap;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
@@ -153,13 +154,6 @@ impl FileType {
             prefix: "lib".to_string(),
             should_replace_hyphens: true,
         }
-    }
-
-    pub fn output_prefix_suffix(&self, target: &Target) -> (String, String) {
-        (
-            format!("{}{}-", self.prefix, target.crate_name()),
-            self.suffix.clone(),
-        )
     }
 }
 
@@ -477,7 +471,7 @@ impl TargetInfo {
             }
         }
 
-        if target_tuple.starts_with("wasm32-") && crate_type == CrateType::Bin && suffix == ".js" {
+        if target_tuple.starts_with("wasm") && crate_type == CrateType::Bin && suffix == ".js" {
             // emscripten binaries generate a .js file, which loads a .wasm
             // file.
             ret.push(FileType {
