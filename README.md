@@ -37,7 +37,29 @@ Why and how I built it: [the background](https://huacnlee.github.io/cargo/why/) 
 
 **如果这个项目帮到了你，请[赞助我](https://github.com/sponsors/huacnlee)。**
 
+## Install Cargo + Forge together
+
+For Apple Silicon and glibc Linux (x86_64 or arm64), with rustup and its Cargo bin directory first on PATH. Run this instead of the standalone installer.
+
+```sh
+curl -fsSL https://github.com/M4n5ter/cargo/releases/download/v0.103.0-3/install-forge.sh | sh
+```
+
+Use `cargo build` as usual. This command restores the original Cargo and removes the private installation.
+
+```sh
+cargo forge-uninstall
+```
+
+The [installer](https://github.com/M4n5ter/cargo/blob/m4n5ter/install-forge.sh) verifies both archives, installs Rust 1.100.1 through rustup if needed, and runs a small Rust program before replacing `$CARGO_HOME/bin/cargo` (normally `~/.cargo/bin/cargo`). It keeps the original entry, Cargo v0.103.0-3 and Forge v0.2.0 in the adjacent `.cargo-forge` directory. Shell profiles, existing Forge installs and the default Rust toolchain stay unchanged. Uninstall leaves rustup toolchains and Cargo caches in place.
+
+The wrapper selects Forge with Rust 1.100.1 for `build`, `check`, `run`, `test`, `bench` and `rustc` as the first argument. Forge's store is off. Cargo handles shared artifacts and GC. Other invocations go to the fork directly, including `metadata`, `-V`, leading global flags and explicit toolchains like `cargo +nightly build`. Use `rustup run stable cargo build` to bypass the wrapper.
+
+If rustup or another installer replaces the wrapper, the uninstaller leaves both the new entry and `.cargo-forge/original` alone. Disable any active huacnlee/cargo guard before installing.
+
 ## Install
+
+For Cargo alone, use the standalone installer.
 
 ```sh
 curl -fsSL https://github.com/M4n5ter/cargo/releases/latest/download/install.sh | sh
