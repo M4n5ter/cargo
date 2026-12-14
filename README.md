@@ -39,7 +39,7 @@ Why and how I built it: [the background](https://huacnlee.github.io/cargo/why/) 
 
 ## Install Cargo + Forge together
 
-For Apple Silicon and glibc Linux (x86_64 or arm64), with rustup and its Cargo bin directory first on PATH. Run this instead of the standalone installer.
+For Apple Silicon and glibc Linux (x86_64 or arm64), with rustup and its Cargo bin directory on PATH. If you use a shim, check that `cargo -V` reports `M4n5ter/cargo` after installation. Run this instead of the standalone installer.
 
 ```sh
 curl -fsSL https://github.com/M4n5ter/cargo/releases/download/v0.103.0-3/install-forge.sh | sh

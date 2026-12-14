@@ -20,11 +20,6 @@ main() {
     exec "$root/uninstall"
   fi
 
-  resolved=$(command -v cargo || :)
-  if ! [ "${resolved%/*}" -ef "$bin" ]; then
-    echo "Expected $target on PATH. Found ${resolved:-no cargo}." >&2
-    die 'Run export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" in this shell, then rerun the installer.'
-  fi
   if [ -e "$root" ] || [ -L "$root" ]; then
     if [ -f "$root/wrapper" ] && [ ! -L "$target" ] && cmp -s "$root/wrapper" "$target"; then
       echo "Already installed. Run cargo forge-uninstall to restore the original Cargo."
@@ -33,6 +28,15 @@ main() {
     die "Existing installation or conflicting files at $root. Leaving $target untouched."
   fi
   [ -f "$target" ] && [ -x "$target" ] || die "Expected an existing executable at $target."
+  # A shim may forward cargo to the rustup bin directory.
+  resolved=$(command -v cargo || :)
+  if ! [ "${resolved%/*}" -ef "$bin" ]; then
+    case ":$PATH:" in
+      *":${CARGO_HOME:-$HOME/.cargo}/bin:"*)
+        echo "cargo resolves to $resolved. After installation, check that cargo -V reports M4n5ter/cargo." >&2 ;;
+      *) die 'Run export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" in this shell, then rerun the installer.' ;;
+    esac
+  fi
   if [ -f "$bin/.cargo-fork/guard.sh" ] && { [ -f "$HOME/Library/LaunchAgents/com.github.huacnlee.cargo-guard.plist" ] ||
       [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/cargo-fork-guard.path" ]; }; then
     die 'The huacnlee/cargo guard would replace the wrapper. Disable that guard before installing.'
