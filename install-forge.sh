@@ -5,6 +5,53 @@ set -eu
 
 die() { printf 'cargo-forge: %s\n' "$*" >&2; exit 1; }
 
+write_wrapper() {
+  cat > "$1" <<'WRAPPER'
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -P "$(dirname "$0")/.cargo-forge" && pwd)
+toolchain=1.100.1
+case "${1-}" in
+  forge-update)
+    shift
+    export FORGE_HOME="$root/forge" RUSTUP_TOOLCHAIN="$toolchain"
+    # Forge invokes rustup to install its backend's toolchain. Keep rustup's
+    # proxy refresh out of the real Cargo home, even if the update fails.
+    real_rustup=$(command -v rustup)
+    export real_rustup
+    update=$(mktemp -d "$root/update.XXXXXX")
+    trap 'rm -rf "$update"' EXIT
+    trap 'exit 1' HUP INT TERM
+    mkdir "$update/bin"
+    cat > "$update/bin/rustup" <<'RUSTUP'
+#!/bin/sh
+set -eu
+if [ "${1-} ${2-}" = 'toolchain install' ]; then
+  if [ "${3-}" != "$RUSTUP_TOOLCHAIN" ]; then
+    echo "cargo-forge: Forge requests ${3-}, but the wrapper pins $RUSTUP_TOOLCHAIN. Keeping the current Forge." >&2
+    exit 1
+  fi
+  set -- "$@" --no-self-update
+fi
+exec "$real_rustup" "$@"
+RUSTUP
+    chmod 755 "$update/bin/rustup"
+    CARGO_HOME="$update" PATH="$update/bin:$PATH" "$FORGE_HOME/bin/forge" self-update "$@"
+    exit 0 ;;
+  forge-uninstall)
+    [ "$#" -eq 1 ] || { echo 'Usage: cargo forge-uninstall' >&2; exit 2; }
+    exec "$root/uninstall" ;;
+  build|b|check|c|run|r|test|t|bench|rustc) ;;
+  *) exec "$root/bin/cargo" "$@" ;;
+esac
+export RUSTUP_TOOLCHAIN="$toolchain"
+export FORGE_HOME="$root/forge" FORGE_CARGO="$root/bin/cargo" FORGE_RUSTC="$root/bin/rustc"
+export CARGO_BUILD_CACHE_KEY_ENV="${CARGO_BUILD_CACHE_KEY_ENV:+$CARGO_BUILD_CACHE_KEY_ENV }__FORGE_CONFIG_ID"
+exec "$FORGE_HOME/bin/forge" --no-store "$@"
+WRAPPER
+  chmod 755 "$1"
+}
+
 main() {
   case "$*" in
     -h|--help) echo 'Usage: sh install-forge.sh [--uninstall]'; exit 0 ;;
@@ -22,7 +69,18 @@ main() {
 
   if [ -e "$root" ] || [ -L "$root" ]; then
     if [ -f "$root/wrapper" ] && [ ! -L "$target" ] && cmp -s "$root/wrapper" "$target"; then
-      echo "Already installed. Run cargo forge-uninstall to restore the original Cargo."
+      # Upgrade an older wrapper without touching its original Cargo or Forge.
+      stage=$(mktemp -d "$root/wrapper.XXXXXX")
+      trap 'rm -rf "$stage"' EXIT
+      write_wrapper "$stage/wrapper"
+      if cmp -s "$stage/wrapper" "$target"; then
+        echo "Already installed. Run cargo forge-update to update Forge."
+      else
+        cp "$stage/wrapper" "$stage/cargo"
+        mv -f "$stage/wrapper" "$root/wrapper"
+        mv -f "$stage/cargo" "$target"
+        echo "Updated the Cargo wrapper. Run cargo forge-update to update Forge."
+      fi
       exit 0
     fi
     die "Existing installation or conflicting files at $root. Leaving $target untouched."
@@ -46,15 +104,15 @@ main() {
     Darwin-arm64|Darwin-aarch64)
       host=aarch64-apple-darwin
       cargo_sha=dc5249d4bb0e5b57df9d769e7f51016645e5862d1f5cab395a37babdaf5b2998
-      forge_sha=fbf9df2e8b109f3241b2130adabb8c2313338194b38fccd4c4a3cb4fab2fefa0 ;;
+      forge_sha=cf33eab8d4299fc9529e4c20165ac5b6ed4c8d30de25bd7bf536dbe3be1e2938 ;;
     Linux-x86_64|Linux-amd64)
       host=x86_64-unknown-linux-gnu
       cargo_sha=6ebe5fbe3b53a10812f4337eb5f7ea46b96b2c96fc54c3434a78779fb05615f4
-      forge_sha=d7393143ce863f1f8987c6c6735146918d42846a2f5b22df7fa3643b02dabcd1 ;;
+      forge_sha=c0ef07cbb359d02af875eb5a8d3506b49740d61c0268fc78add5ac572efb0c6d ;;
     Linux-aarch64|Linux-arm64)
       host=aarch64-unknown-linux-gnu
       cargo_sha=472cee89265fee5f31ea61026fdf8b007aaed4a95ea72d5da7dbf565777d879b
-      forge_sha=f70bd7211f37cbd4bb38960b0fa789ee45fe9c6cf03247ea7138eb18e6de3fee ;;
+      forge_sha=41705071d504c57228c2a0da7f0bfe19184d27ab6843bf226d203a027e2e4076 ;;
     *) die 'Requires Apple Silicon or glibc Linux (x86_64 or arm64).' ;;
   esac
 
@@ -63,7 +121,7 @@ main() {
   trap 'exit 1' HUP INT TERM
   mkdir "$root/bin" "$root/forge" "$root/stage"
   fetch "M4n5ter/cargo/releases/download/v0.103.0-3/cargo-0.103.0-3-$host.tar.gz" "$cargo_sha" "$root/bin"
-  fetch "0xtlt/forge/releases/download/v0.2.0/forge-v0.2.0-$host.tar.gz" "$forge_sha" "$root/forge"
+  fetch "0xtlt/forge/releases/download/v0.2.1/forge-v0.2.1-$host.tar.gz" "$forge_sha" "$root/forge"
 
   rustup toolchain install 1.100.1 --profile minimal --no-self-update --no-update </dev/null
   rustc=$(rustup which --toolchain 1.100.1 rustc)
@@ -73,23 +131,7 @@ main() {
   ln -s "${rustc%/*}/rustdoc" "$root/bin/rustdoc"
   ln -s "${rustc%/*}/../lib" "$root/lib"
 
-  cat > "$root/wrapper" <<'WRAPPER'
-#!/bin/sh
-set -eu
-root=$(CDPATH= cd -P "$(dirname "$0")/.cargo-forge" && pwd)
-case "${1-}" in
-  forge-uninstall)
-    [ "$#" -eq 1 ] || { echo 'Usage: cargo forge-uninstall' >&2; exit 2; }
-    exec "$root/uninstall" ;;
-  build|b|check|c|run|r|test|t|bench|rustc) ;;
-  *) exec "$root/bin/cargo" "$@" ;;
-esac
-export RUSTUP_TOOLCHAIN=1.100.1
-export FORGE_HOME="$root/forge" FORGE_CARGO="$root/bin/cargo" FORGE_RUSTC="$root/bin/rustc"
-export CARGO_BUILD_CACHE_KEY_ENV="${CARGO_BUILD_CACHE_KEY_ENV:+$CARGO_BUILD_CACHE_KEY_ENV }__FORGE_CONFIG_ID"
-exec "$FORGE_HOME/bin/forge" --no-store "$@"
-WRAPPER
-
+  write_wrapper "$root/wrapper"
   cat > "$root/uninstall" <<'UNINSTALL'
 #!/bin/sh
 set -eu
@@ -103,7 +145,7 @@ mv -f "$root/original" "$target"
 rm -rf "$root"
 echo "Restored $target"
 UNINSTALL
-  chmod 755 "$root/uninstall" "$root/wrapper"
+  chmod 755 "$root/uninstall"
   cp "$root/wrapper" "$root/stage/cargo"
   ln -s .. "$root/stage/.cargo-forge"
   (
@@ -124,7 +166,7 @@ UNINSTALL
   mv -f "$root/stage/cargo" "$target"
   trap - EXIT HUP INT TERM
   rm -rf "$root/stage"
-  echo "Installed Cargo + Forge at $target. Restore the previous Cargo with cargo forge-uninstall."
+  echo "Installed Cargo + Forge at $target. Use cargo forge-update to update Forge or cargo forge-uninstall to restore Cargo."
 }
 
 fetch() {

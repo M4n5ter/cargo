@@ -45,13 +45,18 @@ For Apple Silicon and glibc Linux (x86_64 or arm64), with rustup and its Cargo b
 curl -fsSL https://github.com/M4n5ter/cargo/releases/download/v0.103.0-3/install-forge.sh | sh
 ```
 
-Use `cargo build` as usual. This command restores the original Cargo and removes the private installation.
+Use `cargo build` as usual. If you installed an older wrapper, rerun the installer once to add the update command. This keeps your installed Forge and the original Cargo backup.
 
 ```sh
-cargo forge-uninstall
+cargo forge-update --check           # check for a new stable release
+cargo forge-update                   # update the private Forge installation
+cargo forge-update --version v0.2.1  # select a specific release
+cargo forge-uninstall                # restore Cargo and remove the private installation
 ```
 
-The [installer](https://github.com/M4n5ter/cargo/blob/m4n5ter/install-forge.sh) verifies both archives, installs Rust 1.100.1 through rustup if needed, and runs a small Rust program before replacing `$CARGO_HOME/bin/cargo` (normally `~/.cargo/bin/cargo`). It keeps the original entry, Cargo v0.103.0-3 and Forge v0.2.0 in the adjacent `.cargo-forge` directory. Shell profiles, existing Forge installs and the default Rust toolchain stay unchanged. Uninstall leaves rustup toolchains and Cargo caches in place.
+`cargo forge-update` passes its arguments to Forge's `self-update`. It isolates rustup's Cargo proxies during the update. If Forge requests a different primary Rust toolchain, the update stops before replacing the installed backend.
+
+The [installer](https://github.com/M4n5ter/cargo/blob/m4n5ter/install-forge.sh) verifies both archives, installs Rust 1.100.1 through rustup if needed, and runs a small Rust program before replacing `$CARGO_HOME/bin/cargo` (normally `~/.cargo/bin/cargo`). It keeps the original entry, Cargo v0.103.0-3 and Forge v0.2.1 in the adjacent `.cargo-forge` directory. Shell profiles, existing Forge installs and the default Rust toolchain stay unchanged. Uninstall leaves rustup toolchains and Cargo caches in place.
 
 The wrapper selects Forge with Rust 1.100.1 for `build`, `check`, `run`, `test`, `bench` and `rustc` as the first argument. Forge's store is off. Cargo handles shared artifacts and GC. Other invocations go to the fork directly, including `metadata`, `-V`, leading global flags and explicit toolchains like `cargo +nightly build`. Use `rustup run stable cargo build` to bypass the wrapper.
 
