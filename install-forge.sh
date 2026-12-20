@@ -103,16 +103,16 @@ main() {
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64|Darwin-aarch64)
       host=aarch64-apple-darwin
-      cargo_sha=dc5249d4bb0e5b57df9d769e7f51016645e5862d1f5cab395a37babdaf5b2998
-      forge_sha=cf33eab8d4299fc9529e4c20165ac5b6ed4c8d30de25bd7bf536dbe3be1e2938 ;;
+      cargo_sha=7b80e7f2cc80a5a437362b08fa031121adc5c52e5465a763478ae6f12122a6cd
+      forge_sha=9fd8a1cf9aa30a39a19396dcbc19ee9ab36ffb41aff7a52450598f945d1fffb6 ;;
     Linux-x86_64|Linux-amd64)
       host=x86_64-unknown-linux-gnu
-      cargo_sha=6ebe5fbe3b53a10812f4337eb5f7ea46b96b2c96fc54c3434a78779fb05615f4
-      forge_sha=c0ef07cbb359d02af875eb5a8d3506b49740d61c0268fc78add5ac572efb0c6d ;;
+      cargo_sha=712aace3b11e96ab4fc4f0479f3fb693ac6f9751a9b557f0484f3a4f336179bc
+      forge_sha=6939a0acb84feeb51ce298de09a2f07b8b926da27bd9021d62ca0ac027f6b432 ;;
     Linux-aarch64|Linux-arm64)
       host=aarch64-unknown-linux-gnu
-      cargo_sha=472cee89265fee5f31ea61026fdf8b007aaed4a95ea72d5da7dbf565777d879b
-      forge_sha=41705071d504c57228c2a0da7f0bfe19184d27ab6843bf226d203a027e2e4076 ;;
+      cargo_sha=a16068bee196b08424106e3198c3625ae76aa9c1d4e88594500f1b1e854c7469
+      forge_sha=4d71e975668f456607d8bfdfdc415598e4633df59abc3fd3dbc0e37a62ea125a ;;
     *) die 'Requires Apple Silicon or glibc Linux (x86_64 or arm64).' ;;
   esac
 
@@ -120,8 +120,8 @@ main() {
   trap 'rm -rf "$root"' EXIT
   trap 'exit 1' HUP INT TERM
   mkdir "$root/bin" "$root/forge" "$root/stage"
-  fetch "M4n5ter/cargo/releases/download/v0.103.0-3/cargo-0.103.0-3-$host.tar.gz" "$cargo_sha" "$root/bin"
-  fetch "0xtlt/forge/releases/download/v0.2.1/forge-v0.2.1-$host.tar.gz" "$forge_sha" "$root/forge"
+  fetch "M4n5ter/cargo/releases/download/v0.103.0-4/cargo-0.103.0-4-$host.tar.gz" "$cargo_sha" "$root/bin"
+  fetch "0xtlt/forge/releases/download/v0.2.3/forge-v0.2.3-$host.tar.gz" "$forge_sha" "$root/forge"
 
   rustup toolchain install 1.100.1 --profile minimal --no-self-update --no-update </dev/null
   rustc=$(rustup which --toolchain 1.100.1 rustc)
