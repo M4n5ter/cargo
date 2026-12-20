@@ -82,7 +82,7 @@ jobs:
 
       - name: Test unix installer syntax
         if: runner.os != 'Windows'
-        run: sh -n install.sh
+        run: sh -n install.sh && sh -n install-forge.sh
 
       - name: Validate PowerShell installer syntax
         if: runner.os == 'Windows'
@@ -173,8 +173,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          # Pin the combination installer to the archives just verified.
+          version="${RELEASE_TAG#v}"
+          sed -i "s/^  cargo_version=.*/  cargo_version=$version/" install-forge.sh
+          for host in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            sha=$(sha256sum "dist/cargo-$version-$host.tar.gz" | cut -d' ' -f1)
+            sed -i "/^      host=$host$/ { n; s/^      cargo_sha=.*/      cargo_sha=$sha/; }" install-forge.sh
+            grep -Fxq "      cargo_sha=$sha" install-forge.sh
+          done
+          sh -n install-forge.sh
           gh release create "$RELEASE_TAG" --verify-tag --generate-notes --latest \
-            --title "cargo $RELEASE_TAG" dist/* install.sh install.ps1
+            --title "cargo $RELEASE_TAG" dist/* install.sh install.ps1 install-forge.sh
 
       - name: Verify the published update channel
         env:

@@ -60,30 +60,16 @@ main() {
   esac
   bin=$(CDPATH= cd -P "${CARGO_HOME:-$HOME/.cargo}/bin" && pwd) || die 'Install rustup first.'
   target="$bin/cargo"
-  root="$bin/.cargo-forge"
+  installed="$bin/.cargo-forge"
 
   if [ "${1-}" = --uninstall ]; then
-    [ -x "$root/uninstall" ] || die "No installation found at $root."
-    exec "$root/uninstall"
+    [ -x "$installed/uninstall" ] || die "No installation found at $installed."
+    exec "$installed/uninstall"
   fi
 
-  if [ -e "$root" ] || [ -L "$root" ]; then
-    if [ -f "$root/wrapper" ] && [ ! -L "$target" ] && cmp -s "$root/wrapper" "$target"; then
-      # Upgrade an older wrapper without touching its original Cargo or Forge.
-      stage=$(mktemp -d "$root/wrapper.XXXXXX")
-      trap 'rm -rf "$stage"' EXIT
-      write_wrapper "$stage/wrapper"
-      if cmp -s "$stage/wrapper" "$target"; then
-        echo "Already installed. Run cargo forge-update to update Forge."
-      else
-        cp "$stage/wrapper" "$stage/cargo"
-        mv -f "$stage/wrapper" "$root/wrapper"
-        mv -f "$stage/cargo" "$target"
-        echo "Updated the Cargo wrapper. Run cargo forge-update to update Forge."
-      fi
-      exit 0
-    fi
-    die "Existing installation or conflicting files at $root. Leaving $target untouched."
+  if [ -e "$installed" ] || [ -L "$installed" ]; then
+    [ ! -L "$installed" ] && [ ! -L "$target" ] && cmp -s "$installed/wrapper" "$target" ||
+      die "Conflicting installation at $installed. Leaving $target untouched."
   fi
   [ -f "$target" ] && [ -x "$target" ] || die "Expected an existing executable at $target."
   # A shim may forward cargo to the rustup bin directory.
@@ -99,7 +85,8 @@ main() {
       [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/cargo-fork-guard.path" ]; }; then
     die 'The huacnlee/cargo guard would replace the wrapper. Disable that guard before installing.'
   fi
-  for tool in curl tar rustup; do command -v "$tool" >/dev/null || die "Missing $tool."; done
+  for tool in curl tar rustup sort; do command -v "$tool" >/dev/null || die "Missing $tool."; done
+  cargo_version=0.103.0-4
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64|Darwin-aarch64)
       host=aarch64-apple-darwin
@@ -116,12 +103,25 @@ main() {
     *) die 'Requires Apple Silicon or glibc Linux (x86_64 or arm64).' ;;
   esac
 
-  mkdir -m 700 "$root"
-  trap 'rm -rf "$root"' EXIT
+  stage=$(mktemp -d "$bin/.cargo-install.XXXXXXXX")
+  root="$stage/.cargo-forge"
+  trap 'rm -rf "$stage"' EXIT
   trap 'exit 1' HUP INT TERM
-  mkdir "$root/bin" "$root/forge" "$root/stage"
-  fetch "M4n5ter/cargo/releases/download/v0.103.0-4/cargo-0.103.0-4-$host.tar.gz" "$cargo_sha" "$root/bin"
-  fetch "0xtlt/forge/releases/download/v0.2.3/forge-v0.2.3-$host.tar.gz" "$forge_sha" "$root/forge"
+  mkdir -m 700 "$root" "$root/bin"
+  fetch "M4n5ter/cargo/releases/download/v$cargo_version/cargo-$cargo_version-$host.tar.gz" "$cargo_sha" "$root/bin"
+
+  # Keep a newer Forge installed via cargo forge-update, including its store.
+  forge_version=0.2.3
+  current=
+  if [ -x "$installed/forge/bin/forge" ]; then
+    current=$("$installed/forge/bin/forge" --forge-version | awk 'NR==1 {sub(/^v/, "", $2); print $2}')
+  fi
+  if [ -n "$current" ] && [ "$(printf '%s\n' "$current" "$forge_version" | sort -V | tail -1)" = "$current" ]; then
+    ln -s "$installed/forge" "$root/forge"
+  else
+    mkdir "$root/forge"
+    fetch "0xtlt/forge/releases/download/v$forge_version/forge-v$forge_version-$host.tar.gz" "$forge_sha" "$root/forge"
+  fi
 
   rustup toolchain install 1.100.1 --profile minimal --no-self-update --no-update </dev/null
   rustc=$(rustup which --toolchain 1.100.1 rustc)
@@ -146,10 +146,9 @@ rm -rf "$root"
 echo "Restored $target"
 UNINSTALL
   chmod 755 "$root/uninstall"
-  cp "$root/wrapper" "$root/stage/cargo"
-  ln -s .. "$root/stage/.cargo-forge"
+  cp "$root/wrapper" "$stage/cargo"
   (
-    cd "$root/stage"
+    cd "$stage"
     export CARGO_HOME="$PWD/home" FORGE_OFFLINE=1
     mkdir src
     printf '[package]\nname="cargo-forge-probe"\nversion="0.1.0"\nedition="2024"\n[workspace]\n' > Cargo.toml
@@ -159,19 +158,33 @@ UNINSTALL
     [ "$output" = ok ] || die 'Cargo + Forge smoke check failed.'
   )
 
-  # Preserve the actual directory entry, including a relative rustup symlink.
-  ln -P "$target" "$root/original"
-  # After the rename, the backup is the only copy. Never clear it on a signal.
-  trap 'if [ -e "$root/stage/cargo" ]; then rm -rf "$root"; fi' EXIT
-  mv -f "$root/stage/cargo" "$target"
-  trap - EXIT HUP INT TERM
-  rm -rf "$root/stage"
-  echo "Installed Cargo + Forge at $target. Use cargo forge-update to update Forge or cargo forge-uninstall to restore Cargo."
+  if [ -d "$installed" ]; then
+    # The private directory stays put so original (possibly a relative link)
+    # and the independent Forge caches survive a Cargo upgrade.
+    if [ ! -L "$root/forge" ]; then
+      mv "$installed/forge" "$stage/previous-forge"
+      mv "$root/forge" "$installed/forge" || {
+        mv "$stage/previous-forge" "$installed/forge"
+        die "Could not install Forge."
+      }
+    fi
+    for file in bin/cargo bin/rustc bin/rustdoc lib uninstall wrapper; do
+      case "$host" in
+        *-apple-darwin) mv -fh "$root/$file" "$installed/$file" ;;
+        *) mv -fT "$root/$file" "$installed/$file" ;;
+      esac
+    done
+  else
+    ln -P "$target" "$root/original"
+    mv "$root" "$installed"
+  fi
+  mv -f "$stage/cargo" "$target"
+  echo "Installed Cargo + Forge at $target. Rerun this installer to update both, or use cargo forge-update for Forge alone."
 }
 
 fetch() {
   echo "Downloading ${1##*/}..."
-  archive="$root/stage/download.tar.gz"
+  archive="$stage/download.tar.gz"
   curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/$1" -o "$archive"
   if command -v sha256sum >/dev/null; then
     sum=$(sha256sum < "$archive")

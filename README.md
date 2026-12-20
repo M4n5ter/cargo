@@ -37,34 +37,31 @@ Why and how I built it: [the background](https://huacnlee.github.io/cargo/why/) 
 
 **如果这个项目帮到了你，请[赞助我](https://github.com/sponsors/huacnlee)。**
 
-## Install Cargo + Forge together
+## Install or update Cargo + Forge
 
-For Apple Silicon and glibc Linux (x86_64 or arm64), with rustup and its Cargo bin directory on PATH. If you use a shim, check that `cargo -V` reports `M4n5ter/cargo` after installation. Run this instead of the standalone installer.
+Run the same command for a new installation or an upgrade. It installs the latest Cargo fork release and its tested Forge version, keeps a newer stable Forge if you already have one, and runs a small Rust program before switching the Cargo entry point. Use rustup with its Cargo bin directory on PATH.
 
-```sh
-curl -fsSL https://github.com/M4n5ter/cargo/releases/download/v0.103.0-4/install-forge.sh | sh
-```
-
-Use `cargo build` as usual. If you installed an older wrapper, rerun the installer once to add the update command. This keeps your installed Forge and the original Cargo backup.
+**macOS (Apple Silicon) and Linux (glibc x86_64 or arm64)**
 
 ```sh
-cargo forge-update --check           # check for a new stable release
-cargo forge-update                   # update the private Forge installation
-cargo forge-update --version v0.2.3  # select a specific release
-cargo forge-uninstall                # restore Cargo and remove the private installation
+curl -fsSL https://github.com/M4n5ter/cargo/releases/latest/download/install-forge.sh | sh
 ```
 
-`cargo forge-update` passes its arguments to Forge's `self-update`. It isolates rustup's Cargo proxies during the update. If Forge requests a different primary Rust toolchain, the update stops before replacing the installed backend.
+**Windows (x64 MSVC, PowerShell)**
 
-The [installer](https://github.com/M4n5ter/cargo/blob/m4n5ter/install-forge.sh) verifies both archives, installs Rust 1.100.1 through rustup if needed, and runs a small Rust program before replacing `$CARGO_HOME/bin/cargo` (normally `~/.cargo/bin/cargo`). It keeps the original entry, Cargo v0.103.0-4 and Forge v0.2.3 in the adjacent `.cargo-forge` directory. Shell profiles, existing Forge installs and the default Rust toolchain stay unchanged. Uninstall leaves rustup toolchains and Cargo caches in place.
+```powershell
+& ([scriptblock]::Create((irm https://github.com/M4n5ter/cargo/releases/latest/download/install.ps1)))
+```
 
-The wrapper selects Forge with Rust 1.100.1 for `build`, `check`, `run`, `test`, `bench` and `rustc` as the first argument. Forge's store is off. Cargo handles shared artifacts and GC. Other invocations go to the fork directly, including `metadata`, `-V`, leading global flags and explicit toolchains like `cargo +nightly build`. Use `rustup run stable cargo build` to bypass the wrapper.
+The Windows installer enables Forge's **experimental** backend by default for builds launched through `cargo.exe`. It requires the MSVC build tools and Windows SDK. Installation tests native code generation with LLVM fallback disabled. Normal builds keep Forge's usual fallback policy. Pass `-CargoOnly` to install the fork alone or switch an existing pair to standalone Cargo.
 
-If rustup or another installer replaces the wrapper, the uninstaller leaves both the new entry and `.cargo-forge/original` alone. Disable any active huacnlee/cargo guard before installing.
+Run `cargo -V` to check the fork version. The launcher routes `build`, `check`, `run`, `test`, `bench` and `rustc` as the first argument through Forge with Rust 1.100.1. Cargo manages the shared cache. Other commands, including `metadata`, leading global flags and explicit toolchains like `cargo +nightly build`, go to the fork directly. Use `rustup run stable cargo build` to bypass the launcher.
 
-## Install
+For the pair, rerun the installer above to update Cargo. On macOS and Linux you can also update Forge independently with `cargo forge-update` or check with `cargo forge-update --check`. The standalone `cargo self-update` command only updates standalone installations.
 
-For Cargo alone, use the standalone installer.
+To remove the pair and restore the original Cargo, run `cargo forge-uninstall` on macOS or Linux, or use the PowerShell uninstall command below on Windows. Rust toolchains and Cargo build caches stay in place. Disable any active huacnlee/cargo guard before installing.
+
+## Standalone Cargo
 
 ```sh
 curl -fsSL https://github.com/M4n5ter/cargo/releases/latest/download/install.sh | sh
@@ -73,7 +70,7 @@ curl -fsSL https://github.com/M4n5ter/cargo/releases/latest/download/install.sh 
 Windows (PowerShell):
 
 ```powershell
-irm https://github.com/M4n5ter/cargo/releases/latest/download/install.ps1 | iex
+& ([scriptblock]::Create((irm https://github.com/M4n5ter/cargo/releases/latest/download/install.ps1))) -CargoOnly
 ```
 
 This replaces `~/.cargo/bin/cargo` and keeps the rustup proxy as
@@ -95,7 +92,7 @@ Windows (PowerShell):
 & ([scriptblock]::Create((irm https://github.com/M4n5ter/cargo/releases/latest/download/install.ps1))) -Uninstall
 ```
 
-It keeps itself up to date: at most once a day, after a command, cargo checks
+Standalone Cargo checks for updates at most once a day. After a command, it checks
 the latest release in the background and installs it the same way (checksum
 verified, renamed into place, so running builds are not disturbed). Nothing
 is printed; the last result is in `~/.cargo/.fork-update.log`. Set
