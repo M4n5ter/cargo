@@ -10,7 +10,7 @@ write_wrapper() {
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -P "$(dirname "$0")/.cargo-forge" && pwd)
-toolchain=1.100.1
+toolchain=1.101.0
 case "${1-}" in
   forge-update)
     shift
@@ -91,15 +91,15 @@ main() {
     Darwin-arm64|Darwin-aarch64)
       host=aarch64-apple-darwin
       cargo_sha=7b80e7f2cc80a5a437362b08fa031121adc5c52e5465a763478ae6f12122a6cd
-      forge_sha=9fd8a1cf9aa30a39a19396dcbc19ee9ab36ffb41aff7a52450598f945d1fffb6 ;;
+      forge_sha=8f32aa328b6c496d6c080b7b45c9a782bbd586f90020d67dc1e9c9fb363618e9 ;;
     Linux-x86_64|Linux-amd64)
       host=x86_64-unknown-linux-gnu
       cargo_sha=712aace3b11e96ab4fc4f0479f3fb693ac6f9751a9b557f0484f3a4f336179bc
-      forge_sha=6939a0acb84feeb51ce298de09a2f07b8b926da27bd9021d62ca0ac027f6b432 ;;
+      forge_sha=6b0e6654b2be9ce35cd112b078bda54972a7f4a0f5c24d34181b5aef10d503fd ;;
     Linux-aarch64|Linux-arm64)
       host=aarch64-unknown-linux-gnu
       cargo_sha=a16068bee196b08424106e3198c3625ae76aa9c1d4e88594500f1b1e854c7469
-      forge_sha=4d71e975668f456607d8bfdfdc415598e4633df59abc3fd3dbc0e37a62ea125a ;;
+      forge_sha=55b3be1b73b2505137e073317b2675deb224361936a485c5cb184f4ba46645da ;;
     *) die 'Requires Apple Silicon or glibc Linux (x86_64 or arm64).' ;;
   esac
 
@@ -111,7 +111,7 @@ main() {
   fetch "M4n5ter/cargo/releases/download/v$cargo_version/cargo-$cargo_version-$host.tar.gz" "$cargo_sha" "$root/bin"
 
   # Keep a newer Forge installed via cargo forge-update, including its store.
-  forge_version=0.2.3
+  forge_version=0.2.4
   current=
   if [ -x "$installed/forge/bin/forge" ]; then
     current=$("$installed/forge/bin/forge" --forge-version | awk 'NR==1 {sub(/^v/, "", $2); print $2}')
@@ -123,8 +123,8 @@ main() {
     fetch "0xtlt/forge/releases/download/v$forge_version/forge-v$forge_version-$host.tar.gz" "$forge_sha" "$root/forge"
   fi
 
-  rustup toolchain install 1.100.1 --profile minimal --no-self-update --no-update </dev/null
-  rustc=$(rustup which --toolchain 1.100.1 rustc)
+  rustup toolchain install 1.101.0 --profile minimal --no-self-update --no-update </dev/null
+  rustc=$(rustup which --toolchain 1.101.0 rustc)
   # Forge prepends rustc's directory to PATH. Keep nested Cargo calls on
   # the fork, without sending build scripts back into the outer wrapper.
   ln -s "$rustc" "$root/bin/rustc"

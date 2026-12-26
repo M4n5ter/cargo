@@ -43,8 +43,8 @@ function Remove-Pair([string]$Path) {
 }
 
 function New-ForgePair([string]$Stage, [string]$Cargo) {
-    $toolchain = '1.100.1'
-    $forgeVersion = '0.2.3'
+    $toolchain = '1.101.0'
+    $forgeVersion = '0.2.4'
     $root = Join-Path $Stage '.cargo-forge'
     $bin = Join-Path $root 'bin'
     $forge = Join-Path $root 'forge'
@@ -62,7 +62,7 @@ function New-ForgePair([string]$Stage, [string]$Cargo) {
         $url = "https://github.com/0xtlt/forge/releases/download/v$forgeVersion/forge-v$forgeVersion-$triple.tar.gz"
         Write-Host "Downloading Forge v$forgeVersion for $triple..."
         Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive
-        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine 'de69e94701b5cf0fde3437d897d19e08cc676c703d3a9f62cef120362ea42b91') {
+        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine 'b41a8131a3d8609f40212cbb016e2aa6af4b1bc6a5cfba5ebe9499f08fceab8a') {
             throw 'Forge checksum verification failed.'
         }
         & tar.exe -xzf $archive -C $forge
