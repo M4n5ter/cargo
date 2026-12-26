@@ -86,19 +86,19 @@ main() {
     die 'The huacnlee/cargo guard would replace the wrapper. Disable that guard before installing.'
   fi
   for tool in curl tar rustup sort; do command -v "$tool" >/dev/null || die "Missing $tool."; done
-  cargo_version=0.103.0-4
+  cargo_version=0.103.0-5
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64|Darwin-aarch64)
       host=aarch64-apple-darwin
-      cargo_sha=7b80e7f2cc80a5a437362b08fa031121adc5c52e5465a763478ae6f12122a6cd
+      cargo_sha=b52a3e11334f77b38941cb47fdae408aff0fd6d75b18d1ac613ee39f9de542ed
       forge_sha=8f32aa328b6c496d6c080b7b45c9a782bbd586f90020d67dc1e9c9fb363618e9 ;;
     Linux-x86_64|Linux-amd64)
       host=x86_64-unknown-linux-gnu
-      cargo_sha=712aace3b11e96ab4fc4f0479f3fb693ac6f9751a9b557f0484f3a4f336179bc
+      cargo_sha=7ba14a9d57120b5f7ac3017ed1f3ab81f6d93af001dcd821d34b7acfb885e059
       forge_sha=6b0e6654b2be9ce35cd112b078bda54972a7f4a0f5c24d34181b5aef10d503fd ;;
     Linux-aarch64|Linux-arm64)
       host=aarch64-unknown-linux-gnu
-      cargo_sha=a16068bee196b08424106e3198c3625ae76aa9c1d4e88594500f1b1e854c7469
+      cargo_sha=61aa74372ef1da19d3c802571752e47bec1c86dde79fed217879e1e60211974e
       forge_sha=55b3be1b73b2505137e073317b2675deb224361936a485c5cb184f4ba46645da ;;
     *) die 'Requires Apple Silicon or glibc Linux (x86_64 or arm64).' ;;
   esac
