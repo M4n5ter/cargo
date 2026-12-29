@@ -33,6 +33,42 @@ function Restore-Rustup {
     }
 }
 
+function Install-CargoExecutable([string]$Source, [string]$Destination, [string]$Previous) {
+    $item = Get-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+    if (-not $item) {
+        [IO.File]::Move($Source, $Destination)
+        return
+    }
+    if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        [IO.File]::Replace($Source, $Destination, $Previous)
+        return
+    }
+
+    # ReplaceFileW rejects symlink destinations. Rename the rustup proxy itself
+    # without ever opening rustup.exe for writing. PS 5.1 returns Target as an array.
+    $links = @($item.Target)
+    $dir = $item.DirectoryName
+    $rustupPath = Join-Path $dir 'rustup.exe'
+    if ($item.LinkType -ne 'SymbolicLink' -or $links.Count -ne 1 -or
+        [IO.Path]::GetFullPath([IO.Path]::Combine($dir, $links[0])) -ine $rustupPath -or
+        -not (Test-Path -LiteralPath $rustupPath -PathType Leaf)) {
+        throw "Unexpected Cargo link at $Destination. Leaving it untouched."
+    }
+
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        [IO.File]::Move($Source, $Destination, $true)
+    } else {
+        # .NET Framework lacks the overwrite overload. Restore the link on failure.
+        [IO.File]::Move($Destination, $Previous)
+        try {
+            [IO.File]::Move($Source, $Destination)
+        } catch {
+            [IO.File]::Move($Previous, $Destination)
+            throw
+        }
+    }
+}
+
 function Remove-Pair([string]$Path) {
     # Windows PowerShell 5.1 can follow junctions during recursive removal.
     $lib = Join-Path $Path 'lib'
@@ -226,11 +262,7 @@ try {
         if ($managed) { [IO.Directory]::Move($pair, $previous) }
         try {
             if (-not $CargoOnly) { [IO.Directory]::Move($candidate, $pair) }
-            if (Test-Path -LiteralPath $target) {
-                [IO.File]::Replace("$stage\cargo.exe", $target, "$stage\replaced.exe")
-            } else {
-                [IO.File]::Move("$stage\cargo.exe", $target)
-            }
+            Install-CargoExecutable "$stage\cargo.exe" $target "$stage\replaced.exe"
         } catch {
             if (-not $CargoOnly -and -not (Test-Path -LiteralPath $candidate)) {
                 [IO.Directory]::Move($pair, $candidate)
