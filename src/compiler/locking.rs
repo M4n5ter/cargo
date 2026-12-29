@@ -288,7 +288,9 @@ struct UnitLock {
 /// path. GC removes the lock file of an empty package, possibly while a builder
 /// waits on it. A lock on that unlinked file guards nothing, so the builder
 /// locks the new file instead.
-fn open_current_lock(mut open: impl FnMut() -> CargoResult<FileLock>) -> CargoResult<FileLock> {
+pub(super) fn open_current_lock(
+    mut open: impl FnMut() -> CargoResult<FileLock>,
+) -> CargoResult<FileLock> {
     loop {
         let lock = open()?;
         if is_current_lock(lock.file(), lock.path()) {

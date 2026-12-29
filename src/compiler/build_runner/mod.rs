@@ -113,8 +113,12 @@ pub struct BuildRunner<'a, 'gctx> {
     pub object_storage_outputs: BTreeSet<String>,
 
     /// Keeps other Cargos from building this checkout until the build ends.
-    /// Declared last so that it is released after every other lock.
     _checkout_lock: Option<FileLock>,
+
+    /// Holds the shared project build-dir lifecycle lock so idle-project GC
+    /// cannot rename or remove the directory while this Cargo is using it.
+    /// Declared last so that it is released after every other lock.
+    _project_lock: Option<FileLock>,
 }
 
 impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
@@ -177,13 +181,16 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             shared_units: None,
             object_storage_outputs: BTreeSet::new(),
             _checkout_lock: None,
+            _project_lock: None,
         })
     }
 
-    /// Takes the checkout lock before the package cache lock and every
-    /// build-dir, shared-deps and unit lock: a Cargo that waits for the
-    /// checkout holds none of them. See [`layout::lock_checkout`].
+    /// Takes the shared project lifecycle lock and per-checkout lock before
+    /// the package cache lock and every build-dir, shared-deps and unit lock:
+    /// a Cargo that waits for the checkout holds none of them. See
+    /// [`layout::lock_checkout`].
     fn lock_checkout(&mut self) -> CargoResult<()> {
+        self._project_lock = super::build_dir_gc::lock_project_build_dir(self.bcx.ws)?;
         if let Some((path, lock)) = layout::lock_checkout(self.bcx.ws)? {
             self.compilation.checkout_lock = Some(path);
             self._checkout_lock = lock;
@@ -235,6 +242,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         self.lto = super::lto::generate(self.bcx)?;
         self.prepare_units()?;
         self.prepare()?;
+        super::build_dir_gc::record_workspace(self.bcx.ws);
         custom_build::build_map(&mut self)?;
         self.check_collisions()?;
         self.compute_metadata_for_doc_units();

@@ -97,6 +97,19 @@ fn gc_records_build_sizes() {
 }
 
 #[cargo_test]
+fn gc_records_workspace_root() {
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    fork_cargo(&p, "build").run();
+
+    let workspaces = fs::read_to_string(shared_build_dir().join(".cargo-gc-workspaces")).unwrap();
+    let expected = fs::canonicalize(p.root()).unwrap();
+    assert_eq!(
+        workspaces.lines().collect::<Vec<_>>(),
+        vec![expected.to_str().unwrap()]
+    );
+}
+
+#[cargo_test]
 fn gc_keeps_build_script_outputs_above_out_dir() {
     let p = project()
         .file(

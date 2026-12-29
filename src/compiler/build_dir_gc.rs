@@ -59,10 +59,12 @@
 //! * then the least recently built ones are removed whole while all of them
 //!   together are larger than `build.gc.projects-max-size` (50 GiB by
 //!   default), except those built within the last 6 hours, so that working
-//!   on more projects than fit does not rebuild them over and over,
+//!   on more projects than fit does not rebuild them over and over. Projects
+//!   whose recorded source workspaces are all gone on disk are evicted first
+//!   and do not get the 6-hour protection window,
 //! * and while the disk has less than 5% free (at most 20 GiB), the least
-//!   recently built ones go whatever their age: a full disk fails every
-//!   build. `projects-max-size = "none"` turns both off.
+//!   recently built ones go whatever their age (orphans first): a full disk
+//!   fails every build. `projects-max-size = "none"` turns both off.
 //!
 //! Directories a Cargo without this build-dir (e.g. the rustup proxy's) left
 //! in the target-dir (`./target/<profile>/{deps,incremental,build,.fingerprint}`)
@@ -91,7 +93,8 @@ use crate::compiler::locking::{GC_LOCK_FILE, is_gc_lock_file, unit_gc_lock_path}
 use crate::compiler::shared_units::{self, OUT_LINKS_DIR, VARIANTS_DIR};
 use crate::util::flock;
 use crate::util::time_span::maybe_parse_time_span;
-use crate::util::{CargoResult, HumanBytes};
+use crate::util::{CargoResult, FileLock, Filesystem, HumanBytes};
+use crate::workspace::Workspace;
 use crate::workspace::features;
 use crate::workspace::gc::parse_human_size;
 use cargo_util::collections::HashSet;
@@ -112,6 +115,21 @@ const LAST_GC_FILE: &str = ".cargo-gc-last";
 const BUILD_SIZES_FILE: &str = ".cargo-gc-sizes";
 /// The size of a whole project build-dir when it was last measured.
 const SIZE_CACHE_FILE: &str = ".cargo-gc-du";
+/// Canonical workspace roots that have built into this build-dir, one per line.
+const WORKSPACES_FILE: &str = ".cargo-gc-workspaces";
+/// Lock serializing updates to [`WORKSPACES_FILE`] across concurrent checkouts.
+const WORKSPACES_LOCK_FILE: &str = ".cargo-gc-workspaces.lock";
+/// Prefix of per-checkout lock files created by `layout::lock_checkout`.
+const CHECKOUT_LOCK_PREFIX: &str = ".cargo-checkout-lock-";
+/// Prefix of per-project build-dir lifecycle lock files stored in `targets/`,
+/// outside the removable project directory.
+const PROJECT_LOCK_PREFIX: &str = ".cargo-project-lock-";
+/// Sentinel written to [`WORKSPACES_FILE`] when a checkout path cannot be
+/// encoded losslessly on this platform, keeping the build-dir conservatively
+/// non-orphan.
+const UNTRACKED_WORKSPACE_MARKER: &str = "untracked";
+#[cfg(unix)]
+const UNIX_HEX_PREFIX: &str = "unix-hex:";
 
 const DEFAULT_MAX_UNUSED: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_SHARED_MAX_UNUSED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -222,6 +240,67 @@ impl GcSettings {
             projects_max_size,
             frequency,
         }))
+    }
+}
+
+/// Takes a shared lifecycle lock outside `ws`'s build-dir so idle-project GC
+/// cannot rename or remove the directory while this Cargo is using it.
+///
+/// Must be called before `layout::lock_checkout` and `Layout::new` so a new
+/// checkout or profile cannot race with [`remove_project`].
+pub fn lock_project_build_dir(ws: &Workspace<'_>) -> CargoResult<Option<FileLock>> {
+    if features::is_fork_defaults_opt_out() || ws.root_maybe().is_embedded() {
+        return Ok(None);
+    }
+    if ws.shared_build_dir_root().is_none() {
+        return Ok(None);
+    }
+    let build_dir = ws.build_dir().into_path_unlocked();
+    let Some(targets) = build_dir.parent() else {
+        return Ok(None);
+    };
+    let Some(lock_name) = project_lock_name(&build_dir) else {
+        return Ok(None);
+    };
+    paths::create_dir_all(targets)?;
+    if flock::is_on_nfs_mount(targets) {
+        return Ok(None);
+    }
+    let fs = Filesystem::new(targets.to_path_buf());
+    let lock = super::locking::open_current_lock(|| {
+        fs.open_ro_shared_create(&lock_name, ws.gctx(), "project build directory")
+    })?;
+    Ok(Some(lock))
+}
+
+/// Records `ws`'s canonical root in its build-dir so idle-project GC can tell
+/// when every checkout sharing that build-dir has been removed. Never fails
+/// the build.
+pub fn record_workspace(ws: &Workspace<'_>) {
+    if features::is_fork_defaults_opt_out() || ws.root_maybe().is_embedded() {
+        return;
+    }
+    let Some(workspace_root) = ws.shared_build_dir_root() else {
+        return;
+    };
+    let root = ws.build_dir().into_path_unlocked();
+    if flock::is_on_nfs_mount(&root) {
+        return;
+    }
+    let result = if ws.gctx().cli_unstable().fine_grain_locking {
+        record_workspace_root(&root, workspace_root)
+    } else {
+        // Without fine-grain locking, no checkout lock file is created, so
+        // orphan GC cannot prove every checkout sharing this build-dir is
+        // tracked.
+        record_workspace_entry(&root, UNTRACKED_WORKSPACE_MARKER.to_owned())
+    };
+    if let Err(e) = result {
+        debug!(
+            "build.gc failed to record workspace {} in {}: {e:#}",
+            workspace_root.display(),
+            root.display()
+        );
     }
 }
 
@@ -950,7 +1029,12 @@ fn collect_idle_projects(
         }
         let idle = age(last_project_use(&dir)?);
         if idle > settings.shared_max_unused {
-            remove_project(targets, &dir, removed)?;
+            remove_project(
+                targets,
+                &dir,
+                RemoveCondition::IdleOlderThan(settings.shared_max_unused),
+                removed,
+            )?;
             continue;
         }
         if idle > settings.max_unused {
@@ -966,12 +1050,19 @@ fn collect_idle_projects(
         .into_iter()
         .map(|(dir, idle)| {
             let size = project_size(&dir);
-            (dir, idle, size)
+            let orphan = is_orphan_project(&dir);
+            IdleProject {
+                dir,
+                idle,
+                size,
+                orphan,
+            }
         })
         .collect::<Vec<_>>();
-    // Least recently built first.
-    sized.sort_by(|a, b| b.1.cmp(&a.1));
-    let total: u64 = sized.iter().map(|(_, _, size)| size).sum();
+    // Orphan projects first (their source workspaces are gone), then least
+    // recently built first.
+    sized.sort_by(|a, b| b.orphan.cmp(&a.orphan).then_with(|| b.idle.cmp(&a.idle)));
+    let total: u64 = sized.iter().map(|p| p.size).sum();
     let short_of_free = disk_space(targets)
         .map(|(free, size)| min_free_space(size).saturating_sub(free))
         .unwrap_or(0);
@@ -982,39 +1073,283 @@ fn collect_idle_projects(
     evict_projects(targets, sized, total, max_size, short_of_free, removed)
 }
 
-/// Removes whole projects, `sized` least recently built first, see
-/// [`collect_idle_projects`].
+#[derive(Clone, Debug)]
+struct IdleProject {
+    dir: PathBuf,
+    idle: Duration,
+    size: u64,
+    /// True when every recorded source workspace root is confirmed absent on disk.
+    orphan: bool,
+}
+
+/// Re-checked inside [`remove_project`] after acquiring exclusive locks so a
+/// project rebuilt between scanning and locking is never evicted.
+#[derive(Clone, Copy, Debug)]
+enum RemoveCondition {
+    /// Remove regardless of age or workspace state (low disk space).
+    Any,
+    /// Remove only if the project is still unused for longer than this duration.
+    IdleOlderThan(Duration),
+    /// Remove only if the project is still an orphan or unused for longer than
+    /// this duration.
+    OrphanOrIdleOlderThan(Duration),
+}
+
+impl RemoveCondition {
+    fn still_holds(self, dir: &Path) -> CargoResult<bool> {
+        match self {
+            RemoveCondition::Any => Ok(true),
+            RemoveCondition::IdleOlderThan(limit) => Ok(age(last_project_use(dir)?) > limit),
+            RemoveCondition::OrphanOrIdleOlderThan(limit) => {
+                Ok(is_orphan_project(dir) || age(last_project_use(dir)?) > limit)
+            }
+        }
+    }
+}
+
+/// Removes whole projects, `sized` ordered with orphan projects first and then
+/// least recently built first, see [`collect_idle_projects`].
 fn evict_projects(
     targets: &Path,
-    sized: Vec<(PathBuf, Duration, u64)>,
+    sized: Vec<IdleProject>,
     mut total: u64,
     max_size: u64,
     short_of_free: u64,
     removed: &mut Removed,
 ) -> CargoResult<()> {
     // Over the limit: projects built recently stay, so that switching between
-    // more projects than fit does not rebuild them over and over.
+    // more projects than fit does not rebuild them over and over. Orphan
+    // projects whose source workspaces are gone do not get this protection.
     let mut freed = 0;
     let mut left = Vec::with_capacity(sized.len());
-    for (dir, idle, size) in sized {
-        if total > max_size && idle > RECENT_PROJECT && remove_project(targets, &dir, removed)? {
-            total = total.saturating_sub(size);
-            freed += size;
+    for project in sized {
+        let condition = if project.orphan {
+            RemoveCondition::OrphanOrIdleOlderThan(RECENT_PROJECT)
         } else {
-            left.push((dir, size));
+            RemoveCondition::IdleOlderThan(RECENT_PROJECT)
+        };
+        if total > max_size
+            && (project.orphan || project.idle > RECENT_PROJECT)
+            && remove_project(targets, &project.dir, condition, removed)?
+        {
+            total = total.saturating_sub(project.size);
+            freed += project.size;
+        } else {
+            left.push(project);
         }
     }
     // A nearly full disk fails every build: then any project not being built
-    // goes, least recently built first.
-    for (dir, size) in left {
+    // goes, orphans first and then least recently built first.
+    for project in left {
         if freed >= short_of_free {
             break;
         }
-        if remove_project(targets, &dir, removed)? {
-            freed += size;
+        if remove_project(targets, &project.dir, RemoveCondition::Any, removed)? {
+            freed += project.size;
         }
     }
     Ok(())
+}
+
+/// The per-checkout lock filename matching `layout::lock_checkout`.
+fn checkout_lock_name(workspace_root: &Path) -> String {
+    format!(
+        "{CHECKOUT_LOCK_PREFIX}{}",
+        crate::util::hex::short_hash(&workspace_root)
+    )
+}
+
+/// Name of the sibling project lifecycle lock file in `targets/` for `dir`.
+fn project_lock_name(dir: &Path) -> Option<String> {
+    let name = dir.file_name()?;
+    Some(format!(
+        "{PROJECT_LOCK_PREFIX}{}",
+        crate::util::hex::short_hash(&name)
+    ))
+}
+
+fn project_lock_path(targets: &Path, dir: &Path) -> Option<PathBuf> {
+    Some(targets.join(project_lock_name(dir)?))
+}
+
+fn encode_workspace_entry(path: &Path) -> String {
+    if !path.is_absolute() {
+        return UNTRACKED_WORKSPACE_MARKER.to_owned();
+    }
+    if let Some(s) = path
+        .to_str()
+        .filter(|s| !s.is_empty() && !s.contains(['\n', '\r']))
+    {
+        return s.to_owned();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        format!(
+            "{UNIX_HEX_PREFIX}{}",
+            hex::encode(path.as_os_str().as_bytes())
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        UNTRACKED_WORKSPACE_MARKER.to_owned()
+    }
+}
+
+fn decode_workspace_entry(line: &str) -> Option<PathBuf> {
+    if line.is_empty() || line == UNTRACKED_WORKSPACE_MARKER {
+        return None;
+    }
+    #[cfg(unix)]
+    if let Some(encoded) = line.strip_prefix(UNIX_HEX_PREFIX) {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = hex::decode(encoded).ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes));
+        return path.is_absolute().then_some(path);
+    }
+    let path = Path::new(line);
+    path.is_absolute().then(|| path.to_path_buf())
+}
+
+fn read_workspaces_file(path: &Path) -> CargoResult<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::Error::from(e).context(format!("reading {}", path.display()))),
+    }
+}
+
+fn has_workspace_entry(contents: &str, entry: &str) -> bool {
+    contents
+        .lines()
+        .any(|line| line.trim_end_matches('\r') == entry)
+}
+
+/// Serializes writes to [`WORKSPACES_FILE`] in `root`.
+fn lock_workspaces_file(root: &Path) -> CargoResult<fs::File> {
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join(WORKSPACES_LOCK_FILE))?;
+    flock::lock_exclusive(&lock_file)?;
+    Ok(lock_file)
+}
+
+/// Records `workspace_root` in `root/.cargo-gc-workspaces` so idle-project GC
+/// can tell when every checkout sharing this build-dir has been removed.
+fn record_workspace_root(root: &Path, workspace_root: &Path) -> CargoResult<()> {
+    let workspace_root = crate::util::try_canonicalize(workspace_root)
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    record_workspace_entry(root, encode_workspace_entry(&workspace_root))
+}
+
+fn record_workspace_entry(root: &Path, entry: String) -> CargoResult<()> {
+    let path = root.join(WORKSPACES_FILE);
+
+    if let Some(existing) = read_workspaces_file(&path)?
+        && has_workspace_entry(&existing, &entry)
+    {
+        return Ok(());
+    }
+
+    let _lock = lock_workspaces_file(root)?;
+    let existing = read_workspaces_file(&path)?.unwrap_or_default();
+    if has_workspace_entry(&existing, &entry) {
+        return Ok(());
+    }
+
+    let mut seen = HashSet::default();
+    let mut workspaces = Vec::new();
+    for line in existing.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || !seen.insert(line) {
+            continue;
+        }
+        match decode_workspace_entry(line) {
+            Some(p)
+                if matches!(p.try_exists(), Ok(false))
+                    && !root.join(checkout_lock_name(&p)).exists() =>
+            {
+                // Drop checkouts that are confirmed gone and have no checkout
+                // lock left to account for, keeping the list small.
+            }
+            // Keep live checkouts, checkouts whose existence could not be
+            // verified, gone checkouts whose lock file still sits in root,
+            // and any untracked/unrecognized markers so protection is never lost.
+            _ => workspaces.push(line.to_owned()),
+        }
+    }
+    workspaces.push(entry);
+
+    let mut contents = String::new();
+    for ws in workspaces {
+        contents.push_str(&ws);
+        contents.push('\n');
+    }
+    paths::write_atomic(&path, contents)?;
+    Ok(())
+}
+
+/// Whether every recorded workspace root for `dir` is confirmed absent on disk
+/// and every `.cargo-checkout-lock-*` in `dir` is accounted for.
+///
+/// Returns `false` on NFS, when no workspace roots are recorded, when no
+/// `.cargo-checkout-lock-*` file exists to confirm fine-grained checkout
+/// tracking, when the record cannot be read or contains untracked/invalid
+/// entries, when any checkout lock in `dir` does not match a recorded
+/// workspace, when any recorded workspace still exists, or when checking
+/// existence fails with an I/O error (such as permission denied).
+fn is_orphan_project(dir: &Path) -> bool {
+    if flock::is_on_nfs_mount(dir) {
+        return false;
+    }
+    let Ok(contents) = fs::read_to_string(dir.join(WORKSPACES_FILE)) else {
+        return false;
+    };
+    let mut recorded_locks = HashSet::default();
+    for line in contents.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let Some(path) = decode_workspace_entry(line) else {
+            return false;
+        };
+        match path.try_exists() {
+            Ok(false) => {
+                recorded_locks.insert(checkout_lock_name(&path));
+            }
+            Ok(true) | Err(_) => return false,
+        }
+    }
+    if recorded_locks.is_empty() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut saw_checkout_lock = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        if name.starts_with(CHECKOUT_LOCK_PREFIX) {
+            if !recorded_locks.contains(name) {
+                return false;
+            }
+            saw_checkout_lock = true;
+        }
+    }
+    saw_checkout_lock
 }
 
 /// The size of a project's build-dir, cached in [`SIZE_CACHE_FILE`]: a
@@ -1125,26 +1460,68 @@ fn last_project_use(dir: &Path) -> CargoResult<FileTime> {
     Ok(last)
 }
 
-/// Removes a whole project build-dir unless a build holds one of its
-/// `<profile>/.cargo-build-lock` or its `.cargo-checkout-lock-*`, which a
-/// build takes before any profile lock. It is first renamed away so that a
-/// build starting meanwhile gets a fresh, empty directory.
-fn remove_project(targets: &Path, dir: &Path, removed: &mut Removed) -> CargoResult<bool> {
-    let mut _locks = Vec::new();
+/// Removes a whole project build-dir unless a build holds its external
+/// project lifecycle lock (`<targets>/.cargo-project-lock-*`), one of its
+/// `<profile>/.cargo-build-lock` files, its `.cargo-checkout-lock-*`, or its
+/// `.cargo-gc-workspaces.lock`. It is first renamed away while the external
+/// lifecycle lock is held exclusively so a concurrent build cannot enter `dir`
+/// mid-removal and instead gets a fresh directory afterwards.
+fn remove_project(
+    targets: &Path,
+    dir: &Path,
+    condition: RemoveCondition,
+    removed: &mut Removed,
+) -> CargoResult<bool> {
+    if !dir.exists() {
+        return Ok(false);
+    }
+    let project_lock = if !flock::is_on_nfs_mount(targets)
+        && let Some(lock_path) = project_lock_path(targets, dir)
+    {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        match flock::try_lock_exclusive(&file) {
+            Ok(()) => {
+                if !super::locking::is_current_lock(&file, &lock_path) {
+                    return Ok(false);
+                }
+                Some((lock_path, file))
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                debug!("build.gc skipping {}: project lock in use", dir.display());
+                return Ok(false);
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    } else {
+        None
+    };
+
+    let mut inner_locks = Vec::new();
     let mut lock_files = Vec::new();
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         // An earlier pass, or another Cargo, already removed it.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            if let Some((ref lock_path, _)) = project_lock {
+                let _ = fs::remove_file(lock_path);
+            }
+            return Ok(false);
+        }
         Err(e) => return Err(anyhow::Error::from(e).context(format!("reading {}", dir.display()))),
     };
     for entry in entries {
         let path = entry?.path();
-        let is_checkout_lock = path
+        let is_lock = path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(".cargo-checkout-lock-"));
-        if is_checkout_lock {
+            .is_some_and(|n| n.starts_with(CHECKOUT_LOCK_PREFIX) || n == WORKSPACES_LOCK_FILE);
+        if is_lock {
             lock_files.push(path);
         }
     }
@@ -1156,7 +1533,7 @@ fn remove_project(targets: &Path, dir: &Path, removed: &mut Removed) -> CargoRes
             continue;
         };
         match flock::try_lock_exclusive(&file) {
-            Ok(()) => _locks.push(file),
+            Ok(()) => inner_locks.push(file),
             Err(fs::TryLockError::WouldBlock) => {
                 debug!("build.gc skipping {}: in use", dir.display());
                 return Ok(false);
@@ -1164,20 +1541,30 @@ fn remove_project(targets: &Path, dir: &Path, removed: &mut Removed) -> CargoRes
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
     }
+    if !condition.still_holds(dir)? {
+        debug!("build.gc skipping {}: no longer eligible", dir.display());
+        return Ok(false);
+    }
     let size = build_dir_size(dir);
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let trash = targets.join(format!(".{name}{REMOVING_SUFFIX}{}", std::process::id()));
     debug!("build.gc removing idle project {}", dir.display());
-    // Windows cannot rename a directory with open files, the lock files here.
-    let renamed = fs::rename(dir, &trash).or_else(|_| {
-        _locks.clear();
-        fs::rename(dir, &trash)
-    });
-    if let Err(e) = renamed {
+    // Windows refuses to rename a directory while handles inside it are open;
+    // keep the external project lifecycle lock held across the rename.
+    #[cfg(windows)]
+    inner_locks.clear();
+    if let Err(e) = fs::rename(dir, &trash) {
         debug!("build.gc skipping {}: {e}", dir.display());
         return Ok(false);
     }
-    drop(_locks);
+    // Keep the external empty lock file in place on Windows so concurrent
+    // builders never hit ERROR_ACCESS_DENIED on a delete-pending file.
+    #[cfg(unix)]
+    if let Some((ref lock_path, _)) = project_lock {
+        let _ = fs::remove_file(lock_path);
+    }
+    drop(inner_locks);
+    drop(project_lock);
     paths::remove_dir_all(&trash)?;
     removed.projects += 1;
     removed.bytes += size;
@@ -2007,14 +2394,16 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         let projects = [("old-1", 9), ("recent-1", 2), ("newest-1", 1)].map(|(name, hours)| {
             let dir = built_project(&tmp, name, 0, 1);
-            (dir, Duration::from_secs(hours * 3600), 100)
+            filetime::set_file_mtime(dir.join(BUILD_SIZES_FILE), hours_ago(hours as i64)).unwrap();
+            IdleProject {
+                dir,
+                idle: Duration::from_secs(hours * 3600),
+                size: 100,
+                orphan: false,
+            }
         });
-        let left = |projects: &[(PathBuf, Duration, u64)]| {
-            projects
-                .iter()
-                .map(|(d, _, _)| d.exists())
-                .collect::<Vec<_>>()
-        };
+        let left =
+            |projects: &[IdleProject]| projects.iter().map(|p| p.dir.exists()).collect::<Vec<_>>();
 
         // Over the limit: only the project not built recently goes.
         let mut removed = Removed::default();
@@ -2027,6 +2416,535 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         assert_eq!(over_limit, (vec![false, true, true], 1));
         assert_eq!(disk_full, (vec![false, false, false], 3));
+    }
+
+    /// Simulates a fine-grain-locked build of `ws` into `dir`: creates its
+    /// checkout lock file and records its canonical root in `.cargo-gc-workspaces`.
+    fn track_workspace(dir: &Path, ws: &Path) {
+        let canon = crate::util::try_canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+        fs::write(dir.join(checkout_lock_name(&canon)), "").unwrap();
+        record_workspace_root(dir, ws).unwrap();
+    }
+
+    #[test]
+    fn recent_orphan_projects_bypass_six_hour_protection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let targets = tmp.path().join("targets");
+        let ws_orphan = tmp.path().join("ws-orphan");
+        let ws_active = tmp.path().join("ws-active");
+        fs::create_dir_all(&ws_orphan).unwrap();
+        fs::create_dir_all(&ws_active).unwrap();
+
+        let size = 4096;
+        let orphan = built_project(&targets, "orphan-1", 0, size);
+        let active = built_project(&targets, "active-1", 0, size);
+        let legacy = built_project(&targets, "legacy-1", 0, size);
+        filetime::set_file_mtime(orphan.join(BUILD_SIZES_FILE), hours_ago(1)).unwrap();
+        filetime::set_file_mtime(active.join(BUILD_SIZES_FILE), hours_ago(2)).unwrap();
+        filetime::set_file_mtime(legacy.join(BUILD_SIZES_FILE), hours_ago(3)).unwrap();
+
+        track_workspace(&orphan, &ws_orphan);
+        track_workspace(&active, &ws_active);
+        fs::remove_dir_all(&ws_orphan).unwrap();
+
+        assert!(is_orphan_project(&orphan));
+        assert!(!is_orphan_project(&active));
+        assert!(!is_orphan_project(&legacy));
+
+        let mut removed = Removed::default();
+        let settings = GcSettings {
+            projects_max_size: MaxSize::Bytes(1),
+            ..GcSettings::default()
+        };
+        collect_idle_projects(&targets, &[], &settings, &mut removed).unwrap();
+
+        assert!(!orphan.exists());
+        assert!(active.exists());
+        assert!(legacy.exists());
+        assert_eq!(removed.projects, 1);
+    }
+
+    #[test]
+    fn orphan_projects_are_evicted_before_older_active_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let targets = tmp.path().join("targets");
+        let ws_orphan = tmp.path().join("ws-orphan");
+        let ws_old_active = tmp.path().join("ws-old-active");
+        let ws_recent_active = tmp.path().join("ws-recent-active");
+        fs::create_dir_all(&ws_orphan).unwrap();
+        fs::create_dir_all(&ws_old_active).unwrap();
+        fs::create_dir_all(&ws_recent_active).unwrap();
+
+        let size = 64 * 1024;
+        let recent_orphan = built_project(&targets, "orphan-1", 0, size);
+        let old_active = built_project(&targets, "old-active-1", 0, size);
+        let recent_active = built_project(&targets, "recent-active-1", 0, size);
+        filetime::set_file_mtime(recent_orphan.join(BUILD_SIZES_FILE), hours_ago(1)).unwrap();
+        filetime::set_file_mtime(old_active.join(BUILD_SIZES_FILE), hours_ago(9)).unwrap();
+        filetime::set_file_mtime(recent_active.join(BUILD_SIZES_FILE), hours_ago(2)).unwrap();
+
+        track_workspace(&recent_orphan, &ws_orphan);
+        track_workspace(&old_active, &ws_old_active);
+        track_workspace(&recent_active, &ws_recent_active);
+        fs::remove_dir_all(&ws_orphan).unwrap();
+
+        // Room for two of the three projects: the 1h-old orphan goes before the
+        // 9h-old active project.
+        let mut removed = Removed::default();
+        let settings = GcSettings {
+            projects_max_size: MaxSize::Bytes(5 * size as u64),
+            ..GcSettings::default()
+        };
+        collect_idle_projects(&targets, &[], &settings, &mut removed).unwrap();
+        assert!(!recent_orphan.exists());
+        assert!(old_active.exists());
+        assert!(recent_active.exists());
+        assert_eq!(removed.projects, 1);
+
+        // Under low disk space, orphans also go before older active projects.
+        let orphan_disk = built_project(&targets, "orphan-disk-1", 0, 1);
+        let active_disk = built_project(&targets, "active-disk-1", 0, 1);
+        let projects = vec![
+            IdleProject {
+                dir: orphan_disk.clone(),
+                idle: Duration::from_secs(3600),
+                size: 100,
+                orphan: true,
+            },
+            IdleProject {
+                dir: active_disk.clone(),
+                idle: Duration::from_secs(9 * 3600),
+                size: 100,
+                orphan: false,
+            },
+        ];
+        let mut disk_removed = Removed::default();
+        evict_projects(&targets, projects, 200, u64::MAX, 100, &mut disk_removed).unwrap();
+        assert!(!orphan_disk.exists());
+        assert!(active_disk.exists());
+        assert_eq!(disk_removed.projects, 1);
+    }
+
+    #[test]
+    fn shared_build_dir_stays_protected_while_any_workspace_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let targets = tmp.path().join("targets");
+        let ws_a = tmp.path().join("ws-a");
+        let ws_b = tmp.path().join("ws-b");
+        let ws_c = tmp.path().join("ws-c");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        fs::create_dir_all(&ws_c).unwrap();
+
+        let shared = built_project(&targets, "shared-1", 0, 4096);
+        filetime::set_file_mtime(shared.join(BUILD_SIZES_FILE), hours_ago(1)).unwrap();
+
+        record_workspace_root(&shared, &ws_a).unwrap();
+        record_workspace_root(&shared, &ws_b).unwrap();
+        // Recording an already-present workspace is idempotent.
+        record_workspace_root(&shared, &ws_b).unwrap();
+
+        // Removing one checkout leaves the other alive: not an orphan.
+        fs::remove_dir_all(&ws_a).unwrap();
+        assert!(!is_orphan_project(&shared));
+
+        let settings = GcSettings {
+            projects_max_size: MaxSize::Bytes(1),
+            ..GcSettings::default()
+        };
+        let mut removed = Removed::default();
+        collect_idle_projects(&targets, &[], &settings, &mut removed).unwrap();
+        assert!(shared.exists());
+        assert_eq!(removed.projects, 0);
+
+        // Recording a third checkout prunes the deleted one (which has no
+        // checkout lock file left) and keeps live ones.
+        track_workspace(&shared, &ws_c);
+        let recorded = fs::read_to_string(shared.join(WORKSPACES_FILE)).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        let canon_b = crate::util::try_canonicalize(&ws_b).unwrap();
+        let canon_c = crate::util::try_canonicalize(&ws_c).unwrap();
+        assert_eq!(lines.len(), 2, "{recorded}");
+        assert!(lines.contains(&canon_b.to_str().unwrap()));
+        assert!(lines.contains(&canon_c.to_str().unwrap()));
+
+        // Once every checkout is gone, it becomes an orphan and is evicted.
+        fs::remove_dir_all(&ws_b).unwrap();
+        fs::remove_dir_all(&ws_c).unwrap();
+        assert!(is_orphan_project(&shared));
+
+        collect_idle_projects(&targets, &[], &settings, &mut removed).unwrap();
+        assert!(!shared.exists());
+        assert_eq!(removed.projects, 1);
+    }
+
+    #[test]
+    fn orphan_eviction_respects_locks_and_conservative_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let targets = tmp.path().join("targets");
+        let ws_build_locked = tmp.path().join("ws-build-locked");
+        let ws_checkout_locked = tmp.path().join("ws-checkout-locked");
+        fs::create_dir_all(&ws_build_locked).unwrap();
+        fs::create_dir_all(&ws_checkout_locked).unwrap();
+
+        let build_locked = built_project(&targets, "build-locked-1", 0, 4096);
+        filetime::set_file_mtime(build_locked.join(BUILD_SIZES_FILE), hours_ago(1)).unwrap();
+        let build_lock_path = build_locked.join("debug/.cargo-build-lock");
+        fs::write(&build_lock_path, "").unwrap();
+        track_workspace(&build_locked, &ws_build_locked);
+        fs::remove_dir_all(&ws_build_locked).unwrap();
+        assert!(is_orphan_project(&build_locked));
+
+        let checkout_locked = built_project(&targets, "checkout-locked-1", 0, 4096);
+        filetime::set_file_mtime(checkout_locked.join(BUILD_SIZES_FILE), hours_ago(1)).unwrap();
+        let canon_checkout_locked = crate::util::try_canonicalize(&ws_checkout_locked).unwrap();
+        let checkout_lock_path = checkout_locked.join(checkout_lock_name(&canon_checkout_locked));
+        fs::write(&checkout_lock_path, "").unwrap();
+        record_workspace_root(&checkout_locked, &ws_checkout_locked).unwrap();
+        fs::remove_dir_all(&ws_checkout_locked).unwrap();
+        assert!(is_orphan_project(&checkout_locked));
+
+        let build_lock = fs::File::open(&build_lock_path).unwrap();
+        flock::lock_shared(&build_lock).unwrap();
+        let checkout_lock = fs::File::open(&checkout_lock_path).unwrap();
+        flock::lock_shared(&checkout_lock).unwrap();
+
+        let mut removed = Removed::default();
+        let settings = GcSettings {
+            projects_max_size: MaxSize::Bytes(1),
+            ..GcSettings::default()
+        };
+        collect_idle_projects(&targets, &[], &settings, &mut removed).unwrap();
+        drop(build_lock);
+        drop(checkout_lock);
+        assert!(build_locked.exists());
+        assert!(checkout_locked.exists());
+        assert_eq!(removed.projects, 0);
+
+        // Missing, empty, relative, mixed-invalid, and non-UTF-8 workspace files
+        // must never be treated as orphans.
+        let meta_dir = tmp.path().join("meta-check");
+        fs::create_dir_all(&meta_dir).unwrap();
+        assert!(!is_orphan_project(&meta_dir));
+
+        fs::write(meta_dir.join(WORKSPACES_FILE), "").unwrap();
+        assert!(!is_orphan_project(&meta_dir));
+
+        fs::write(meta_dir.join(WORKSPACES_FILE), "\n  \n").unwrap();
+        assert!(!is_orphan_project(&meta_dir));
+
+        fs::write(meta_dir.join(WORKSPACES_FILE), "relative/workspace\n").unwrap();
+        assert!(!is_orphan_project(&meta_dir));
+
+        let missing_abs = tmp.path().join("definitely-missing");
+        fs::write(
+            meta_dir.join(WORKSPACES_FILE),
+            format!("{}\nrelative/workspace\n", missing_abs.display()),
+        )
+        .unwrap();
+        assert!(!is_orphan_project(&meta_dir));
+
+        fs::write(meta_dir.join(WORKSPACES_FILE), [0xffu8, 0xfe]).unwrap();
+        assert!(!is_orphan_project(&meta_dir));
+
+        // Permission error checking existence must be treated conservatively.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let perm_dir = tmp.path().join("perm-check");
+            fs::create_dir_all(&perm_dir).unwrap();
+            let restricted = tmp.path().join("restricted-parent");
+            let hidden_ws = restricted.join("ws");
+            fs::create_dir_all(&hidden_ws).unwrap();
+            record_workspace_root(&perm_dir, &hidden_ws).unwrap();
+            fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
+            let orphan = is_orphan_project(&perm_dir);
+            fs::set_permissions(&restricted, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(!orphan);
+        }
+    }
+
+    #[test]
+    fn untracked_checkout_lock_blocks_orphan_eviction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let targets = tmp.path().join("targets");
+        let ws_old = tmp.path().join("ws-old");
+        let ws_new = tmp.path().join("ws-new");
+        fs::create_dir_all(&ws_old).unwrap();
+        fs::create_dir_all(&ws_new).unwrap();
+
+        // Simulate an upgrade: an older Cargo created a checkout lock for
+        // ws_old without writing .cargo-gc-workspaces, then a newer Cargo
+        // built ws_new into the same shared build-dir.
+        let shared = built_project(&targets, "shared-upgrade-1", 0, 4096);
+        filetime::set_file_mtime(shared.join(BUILD_SIZES_FILE), hours_ago(1)).unwrap();
+        let canon_old = crate::util::try_canonicalize(&ws_old).unwrap();
+        let canon_new = crate::util::try_canonicalize(&ws_new).unwrap();
+        fs::write(shared.join(checkout_lock_name(&canon_old)), "").unwrap();
+        fs::write(shared.join(checkout_lock_name(&canon_new)), "").unwrap();
+        record_workspace_root(&shared, &ws_new).unwrap();
+
+        // Deleting ws_new must not classify the build-dir as an orphan while
+        // ws_old's checkout lock is unaccounted for.
+        fs::remove_dir_all(&ws_new).unwrap();
+        assert!(!is_orphan_project(&shared));
+
+        let settings = GcSettings {
+            projects_max_size: MaxSize::Bytes(1),
+            ..GcSettings::default()
+        };
+        let mut removed = Removed::default();
+        collect_idle_projects(&targets, &[], &settings, &mut removed).unwrap();
+        assert!(shared.exists());
+        assert_eq!(removed.projects, 0);
+
+        // Contrast: when both checkouts were tracked by this Cargo, pruning
+        // keeps a deleted checkout's entry while its lock file still exists, so
+        // once both checkouts are deleted all lock files are accounted for.
+        let ws_a = tmp.path().join("ws-a");
+        let ws_b = tmp.path().join("ws-b");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        let tracked = built_project(&targets, "tracked-shared-1", 0, 4096);
+        filetime::set_file_mtime(tracked.join(BUILD_SIZES_FILE), hours_ago(1)).unwrap();
+        let canon_a = crate::util::try_canonicalize(&ws_a).unwrap();
+        let canon_b = crate::util::try_canonicalize(&ws_b).unwrap();
+        fs::write(tracked.join(checkout_lock_name(&canon_a)), "").unwrap();
+        record_workspace_root(&tracked, &ws_a).unwrap();
+        fs::remove_dir_all(&ws_a).unwrap();
+
+        fs::write(tracked.join(checkout_lock_name(&canon_b)), "").unwrap();
+        record_workspace_root(&tracked, &ws_b).unwrap();
+        assert!(!is_orphan_project(&tracked));
+
+        fs::remove_dir_all(&ws_b).unwrap();
+        assert!(is_orphan_project(&tracked));
+        collect_idle_projects(&targets, &[], &settings, &mut removed).unwrap();
+        assert!(!tracked.exists());
+        assert_eq!(removed.projects, 1);
+    }
+
+    #[test]
+    fn special_workspace_paths_and_read_errors_preserve_protection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let targets = tmp.path().join("targets");
+        let settings = GcSettings {
+            projects_max_size: MaxSize::Bytes(1),
+            ..GcSettings::default()
+        };
+
+        // Untracked marker (e.g. non-representable path) must never be wiped
+        // out by a subsequent normal checkout build.
+        let marked = built_project(&targets, "marked-1", 0, 4096);
+        filetime::set_file_mtime(marked.join(BUILD_SIZES_FILE), hours_ago(1)).unwrap();
+        let ws_normal = tmp.path().join("ws-normal");
+        fs::create_dir_all(&ws_normal).unwrap();
+        record_workspace_root(&marked, Path::new("relative-untrackable")).unwrap();
+        record_workspace_root(&marked, &ws_normal).unwrap();
+        fs::remove_dir_all(&ws_normal).unwrap();
+        assert!(!is_orphan_project(&marked));
+        let mut removed = Removed::default();
+        collect_idle_projects(&targets, &[], &settings, &mut removed).unwrap();
+        assert!(marked.exists());
+        assert_eq!(removed.projects, 0);
+
+        // Non-NotFound read error (invalid UTF-8) must fail without
+        // overwriting the existing file.
+        let corrupt = built_project(&targets, "corrupt-1", 0, 4096);
+        filetime::set_file_mtime(corrupt.join(BUILD_SIZES_FILE), hours_ago(1)).unwrap();
+        let ws_live = tmp.path().join("ws-live");
+        fs::create_dir_all(&ws_live).unwrap();
+        let raw_bytes = [0xffu8, 0xfe, 0x00];
+        fs::write(corrupt.join(WORKSPACES_FILE), raw_bytes).unwrap();
+        assert!(record_workspace_root(&corrupt, &ws_live).is_err());
+        assert_eq!(fs::read(corrupt.join(WORKSPACES_FILE)).unwrap(), raw_bytes);
+        assert!(!is_orphan_project(&corrupt));
+
+        // Unix paths with newlines or non-UTF-8 bytes are encoded losslessly
+        // and preserved when a normal checkout builds into the same build-dir.
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            let special = built_project(&targets, "special-unix-1", 0, 4096);
+            filetime::set_file_mtime(special.join(BUILD_SIZES_FILE), hours_ago(1)).unwrap();
+            let ws_newline = tmp.path().join("ws-with-\n-newline");
+            let ws_non_utf8 = tmp.path().join(OsStr::from_bytes(b"ws-bad-\xff-utf8"));
+            let ws_plain = tmp.path().join("ws-plain");
+            fs::create_dir_all(&ws_newline).unwrap();
+            fs::create_dir_all(&ws_plain).unwrap();
+            let created_non_utf8 = fs::create_dir_all(&ws_non_utf8).is_ok();
+
+            // Always verify lossless round-tripping of non-UTF-8 Unix paths
+            // even on filesystems (such as APFS) that reject invalid UTF-8 names.
+            let encoded_non_utf8 = encode_workspace_entry(&ws_non_utf8);
+            assert!(encoded_non_utf8.starts_with(UNIX_HEX_PREFIX));
+            assert_eq!(
+                decode_workspace_entry(&encoded_non_utf8).as_deref(),
+                Some(ws_non_utf8.as_path())
+            );
+
+            track_workspace(&special, &ws_newline);
+            if created_non_utf8 {
+                track_workspace(&special, &ws_non_utf8);
+            }
+            track_workspace(&special, &ws_plain);
+
+            // Deleting the plain checkout must keep protection while special
+            // checkouts still exist.
+            fs::remove_dir_all(&ws_plain).unwrap();
+            assert!(!is_orphan_project(&special));
+            collect_idle_projects(&targets, &[], &settings, &mut removed).unwrap();
+            assert!(special.exists());
+
+            // Deleting the special checkouts makes it a confirmed orphan.
+            fs::remove_dir_all(&ws_newline).unwrap();
+            if created_non_utf8 {
+                fs::remove_dir_all(&ws_non_utf8).unwrap();
+            }
+            assert!(is_orphan_project(&special));
+            collect_idle_projects(&targets, &[], &settings, &mut removed).unwrap();
+            assert!(!special.exists());
+            assert_eq!(removed.projects, 1);
+        }
+    }
+
+    #[test]
+    fn remove_project_rechecks_eligibility_after_locking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let targets = tmp.path().join("targets");
+
+        // Case 1: scanned as a recent orphan, then a new checkout registers a
+        // live workspace before eviction locks the project.
+        let ws_gone = tmp.path().join("ws-gone");
+        let ws_rebuilt = tmp.path().join("ws-rebuilt");
+        fs::create_dir_all(&ws_gone).unwrap();
+        fs::create_dir_all(&ws_rebuilt).unwrap();
+
+        let revived = built_project(&targets, "revived-1", 0, 4096);
+        filetime::set_file_mtime(revived.join(BUILD_SIZES_FILE), hours_ago(1)).unwrap();
+        track_workspace(&revived, &ws_gone);
+        fs::remove_dir_all(&ws_gone).unwrap();
+        assert!(is_orphan_project(&revived));
+
+        let stale_scan = vec![IdleProject {
+            dir: revived.clone(),
+            idle: Duration::from_secs(3600),
+            size: 100,
+            orphan: true,
+        }];
+
+        // Simulate another checkout completing a build before remove_project runs.
+        record_workspace_root(&revived, &ws_rebuilt).unwrap();
+        let mut removed = Removed::default();
+        evict_projects(&targets, stale_scan, 100, 1, 0, &mut removed).unwrap();
+        assert!(revived.exists());
+        assert_eq!(removed.projects, 0);
+
+        // Case 2: scanned as older than 6 hours, then rebuilt right before
+        // eviction acquires locks.
+        let refreshed = built_project(&targets, "refreshed-1", 0, 4096);
+        filetime::set_file_mtime(refreshed.join(BUILD_SIZES_FILE), hours_ago(9)).unwrap();
+        let stale_age_scan = vec![IdleProject {
+            dir: refreshed.clone(),
+            idle: Duration::from_secs(9 * 3600),
+            size: 100,
+            orphan: false,
+        }];
+        touch(&refreshed.join(BUILD_SIZES_FILE), FileTime::now()).unwrap();
+        evict_projects(&targets, stale_age_scan, 100, 1, 0, &mut removed).unwrap();
+        assert!(refreshed.exists());
+        assert_eq!(removed.projects, 0);
+
+        // Case 3: an active workspace-file lock prevents removal.
+        let ws_lock_held = tmp.path().join("ws-lock-held");
+        fs::create_dir_all(&ws_lock_held).unwrap();
+        let locked = built_project(&targets, "ws-lock-1", 0, 4096);
+        filetime::set_file_mtime(locked.join(BUILD_SIZES_FILE), hours_ago(1)).unwrap();
+        track_workspace(&locked, &ws_lock_held);
+        fs::remove_dir_all(&ws_lock_held).unwrap();
+        let _ws_lock = lock_workspaces_file(&locked).unwrap();
+        let locked_scan = vec![IdleProject {
+            dir: locked.clone(),
+            idle: Duration::from_secs(3600),
+            size: 100,
+            orphan: true,
+        }];
+        evict_projects(&targets, locked_scan, 100, 1, 0, &mut removed).unwrap();
+        assert!(locked.exists());
+        assert_eq!(removed.projects, 0);
+    }
+
+    #[test]
+    fn external_project_lock_blocks_removal_while_build_enters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let targets = tmp.path().join("targets");
+        let ws = tmp.path().join("ws-orphan");
+        fs::create_dir_all(&ws).unwrap();
+
+        let orphan = built_project(&targets, "proj-lock-1", 0, 4096);
+        filetime::set_file_mtime(orphan.join(BUILD_SIZES_FILE), hours_ago(1)).unwrap();
+        track_workspace(&orphan, &ws);
+        fs::remove_dir_all(&ws).unwrap();
+        assert!(is_orphan_project(&orphan));
+
+        // Simulate a new build entering `orphan` (e.g. a new checkout or new
+        // profile like `release`) by holding the external shared lifecycle lock
+        // while no lock files inside `orphan` are held yet.
+        let lock_path = project_lock_path(&targets, &orphan).unwrap();
+        let shared_lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        flock::lock_shared(&shared_lock).unwrap();
+
+        let settings = GcSettings {
+            projects_max_size: MaxSize::Bytes(1),
+            ..GcSettings::default()
+        };
+        let mut removed = Removed::default();
+        collect_idle_projects(&targets, &[], &settings, &mut removed).unwrap();
+        assert!(orphan.exists());
+        assert_eq!(removed.projects, 0);
+
+        // Once the concurrent build releases the shared project lifecycle lock,
+        // GC evicts the orphan and cleans up the external lock file.
+        drop(shared_lock);
+        collect_idle_projects(&targets, &[], &settings, &mut removed).unwrap();
+        assert!(!orphan.exists());
+        #[cfg(unix)]
+        assert!(!lock_path.exists());
+        assert_eq!(removed.projects, 1);
+    }
+
+    #[test]
+    fn missing_checkout_lock_preserves_six_hour_protection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let targets = tmp.path().join("targets");
+        let ws = tmp.path().join("ws-no-fgl");
+        fs::create_dir_all(&ws).unwrap();
+
+        // Without any `.cargo-checkout-lock-*` (e.g. fine-grain locking
+        // disabled), GC cannot prove all checkouts were recorded and must keep
+        // the 6-hour protection window.
+        let dir = built_project(&targets, "no-fgl-1", 0, 4096);
+        filetime::set_file_mtime(dir.join(BUILD_SIZES_FILE), hours_ago(1)).unwrap();
+        record_workspace_root(&dir, &ws).unwrap();
+        fs::remove_dir_all(&ws).unwrap();
+        assert!(!is_orphan_project(&dir));
+
+        let settings = GcSettings {
+            projects_max_size: MaxSize::Bytes(1),
+            ..GcSettings::default()
+        };
+        let mut removed = Removed::default();
+        collect_idle_projects(&targets, &[], &settings, &mut removed).unwrap();
+        assert!(dir.exists());
+        assert_eq!(removed.projects, 0);
     }
 
     #[test]

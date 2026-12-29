@@ -212,7 +212,9 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   checkout, a repository you stopped working on, the worktree of a finished
   task) is removed whole; and all of them together fit 50 GiB, the least
   recently built going first, except those built in the last 6 hours, so
-  moving between more projects than fit does not rebuild them over and over.
+  moving between more projects than fit does not rebuild them over and over
+  (projects whose source workspaces are all deleted go first without the 6-hour
+  protection).
   When the disk has less than 5% free (at most 20 GiB), the least recently
   built projects go whatever their age: a full disk fails every build.
   The units an edit replaces are removed right away, unless another worktree
