@@ -55,7 +55,7 @@ curl -fsSL https://github.com/M4n5ter/cargo/releases/latest/download/install-for
 
 The Windows installer enables Forge's **experimental** backend by default for builds launched through `cargo.exe`. It requires the MSVC build tools and Windows SDK. Installation tests native code generation with LLVM fallback disabled. Normal builds keep Forge's usual fallback policy. Pass `-CargoOnly` to install the fork alone or switch an existing pair to standalone Cargo.
 
-Run `cargo -V` to check the fork version. The launcher routes `build`, `check`, `run`, `test`, `bench` and `rustc` as the first argument through Forge v0.2.4 with Rust 1.101.0. Cargo manages the shared cache. Other commands, including `metadata`, leading global flags and explicit toolchains like `cargo +nightly build`, go to the fork directly. Use `rustup run stable cargo build` to bypass the launcher.
+Run `cargo -V` to check the fork version. The launcher routes `build`, `check`, `run`, `test`, `bench` and `rustc` as the first argument through Forge v0.3.0 with Rust 1.101.0. Cargo manages the shared cache. Other commands, including `metadata`, leading global flags and explicit toolchains like `cargo +nightly build`, go to the fork directly. Use `rustup run stable cargo build` to bypass the launcher.
 
 For the pair, rerun the installer above to update Cargo. On macOS and Linux you can also update Forge independently with `cargo forge-update` or check with `cargo forge-update --check`. The standalone `cargo self-update` command only updates standalone installations.
 

@@ -91,15 +91,15 @@ main() {
     Darwin-arm64|Darwin-aarch64)
       host=aarch64-apple-darwin
       cargo_sha=b52a3e11334f77b38941cb47fdae408aff0fd6d75b18d1ac613ee39f9de542ed
-      forge_sha=8f32aa328b6c496d6c080b7b45c9a782bbd586f90020d67dc1e9c9fb363618e9 ;;
+      forge_sha=f0a09017ce229f696278d63c19e6d25d1ed1023b75352d53e3baacda987d0e09 ;;
     Linux-x86_64|Linux-amd64)
       host=x86_64-unknown-linux-gnu
       cargo_sha=7ba14a9d57120b5f7ac3017ed1f3ab81f6d93af001dcd821d34b7acfb885e059
-      forge_sha=6b0e6654b2be9ce35cd112b078bda54972a7f4a0f5c24d34181b5aef10d503fd ;;
+      forge_sha=e2f921c2a88765954240a2792266e385a6cbb1c0570dd123e7ba763e0b007ceb ;;
     Linux-aarch64|Linux-arm64)
       host=aarch64-unknown-linux-gnu
       cargo_sha=61aa74372ef1da19d3c802571752e47bec1c86dde79fed217879e1e60211974e
-      forge_sha=55b3be1b73b2505137e073317b2675deb224361936a485c5cb184f4ba46645da ;;
+      forge_sha=76e9ace42aec461f8e4ea5b189078f10dde161746b4520e2f121835abbeb47d5 ;;
     *) die 'Requires Apple Silicon or glibc Linux (x86_64 or arm64).' ;;
   esac
 
@@ -111,7 +111,7 @@ main() {
   fetch "M4n5ter/cargo/releases/download/v$cargo_version/cargo-$cargo_version-$host.tar.gz" "$cargo_sha" "$root/bin"
 
   # Keep a newer Forge installed via cargo forge-update, including its store.
-  forge_version=0.2.4
+  forge_version=0.3.0
   current=
   if [ -x "$installed/forge/bin/forge" ]; then
     current=$("$installed/forge/bin/forge" --forge-version | awk 'NR==1 {sub(/^v/, "", $2); print $2}')

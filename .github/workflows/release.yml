@@ -23,11 +23,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # GitHub's arm64 macOS pools are often short of capacity, so both
-          # macOS targets build on Intel; aarch64 is cross-compiled.
-          - os: macos-15-intel
+          # Build natively on Apple Silicon and cross-compile the Intel archive.
+          - os: macos-15
             target: aarch64-apple-darwin
-          - os: macos-15-intel
+          - os: macos-15
             target: x86_64-apple-darwin
           # The oldest supported runners, so the binary needs an older glibc.
           - os: ubuntu-22.04
@@ -99,7 +98,7 @@ jobs:
           }
 
       - name: Test build-dir GC
-        if: matrix.target != 'aarch64-apple-darwin'
+        if: matrix.target != 'x86_64-apple-darwin'
         run: cargo test --locked --lib build_dir_gc
 
       - name: Build release
@@ -124,9 +123,8 @@ jobs:
             tar -czf "dist/$name.tar.gz" -C stage cargo
             asset="$name.tar.gz"
           fi
-          # aarch64-apple-darwin is cross-compiled and cannot run here.
-          if [ "$RELEASE_TARGET" = aarch64-apple-darwin ]; then
-            file stage/cargo | grep -q arm64
+          if [ "$RELEASE_TARGET" = x86_64-apple-darwin ]; then
+            file stage/cargo | grep -q x86_64
           else
             "stage/cargo$([ "$RUNNER_OS" = Windows ] && echo .exe)" --version
             ci/smoke-installed.sh "stage/cargo$([ "$RUNNER_OS" = Windows ] && echo .exe)"
